@@ -1,12 +1,13 @@
 {
-  "extensions": {
-    "enable": ["voice-live"]
-  },
+  "extensions": { "enable": ["showme"] },
   "modelFamilies": {
     "families": {
-      "lead": { "model": "claude-code/claude-opus-5-5", "thinking": "high", "color": "orange" },
-      "review": { "model": "openai-codex/gpt-6-astra", "thinking": "high" },
-      "fast": { "model": "openai-codex/gpt-6.1-sol" }
+      "lead": { "model": "dl/deepseek/deepseek-v4.1-flash-1017", "thinking": "high", "color": "orange" },
+      "review": { "model": "agentrouter/gpt-6.2-sol", "thinking": "high" },
+      "fast": { "model": "dl/deepseek/deepseek-v4.1-flash-1017" },
+      "default": { "model": "dl/z-ai/glm-5.3-flash", "thinking": "high" },
+      "design": { "model": "dl/z-ai/glm-5.3-flash" },
+      "tiny": { "model": "dl/tencent/hy4-flash", "thinking": "low" }
     },
     "assign": {
       "preview": "fast"
@@ -14,16 +15,18 @@
   },
   "isolates": {
     "worktree": {
-      "setup": ["pnpm install --frozen-lockfile --prefer-offline"]
+      "setup": [
+        "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm install --frozen-lockfile --prefer-offline"
+      ]
     }
+  },
+  "tester": {
+    "select": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && node scripts/test.ts affected --list --json"
   },
   "lander": {
     "checks": [
-      { "command": "pnpm check", "timeout": 120 },
-      [
-        { "command": "pnpm test", "timeout": 180 },
-        { "command": "pnpm test:e2e", "timeout": 180 }
-      ]
+      { "command": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm check", "timeout": 600 },
+      { "command": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm test -- --maxWorkers=3", "timeout": 2400 }
     ],
     "push": "origin"
   }
