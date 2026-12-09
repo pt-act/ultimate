@@ -1,71 +1,64 @@
+import { offsetEntryId } from '../../lib/ids.shared.ts'
+import type { ConversationId, Tx } from '@earendil-works/pi-durable'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
-import { onCommit } from '../../lib/commits.ts'
 import { AgentDoc } from '@earendil-works/pi-durable'
-import type { ConversationId, Cursor, EntryId } from '@earendil-works/pi-durable'
 import {
   contextUsage,
   estimateAfterHead,
   lastAssistant,
   promptTokens,
-} from '../../lib/context-usage.ts'
+} from '../../lib/context-usage.shared.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { ContextUsageDoc } from './api.ts'
+import { projection } from './projection.ts'
 
-/** Keep one server-side context measure, including recovery of an interrupted projection on open. */
 export function contextBehavior(
-  host: Pick<ExtensionHost, 'harness' | 'onOpen' | 'onClose' | 'notice'> & {
+  host: Pick<ExtensionHost, 'harness' | 'onOpen' | 'notice' | 'resource'> & {
     modelRuntime: Pick<ExtensionHost['modelRuntime'], 'getModel'>
   },
 ) {
-  let stop: (() => void) | undefined
-  let closed = false
-  let backfill: Promise<void> | undefined
-  const pending = new Map<ConversationId, Promise<void>>()
-
+  const windowOf = async (tx: Tx, id: ConversationId) => {
+    const { model } = await tx.doc(AgentDoc, id)
+    return model
+      ? host.modelRuntime.getModel(model.provider, model.modelId)?.contextWindow
+      : undefined
+  }
   const reconcile = async (id: ConversationId) => {
-    if (closed) return
     const harness = host.harness()
     const conversation = await harness.conversation(id, context)
     if (!conversation) return
     const view = await conversation.context(context)
-    // A fork's inherited responses do not measure its own requests; its document starts initial.
-    const own = view.entries.filter((entry) => entry.conversationId === id)
-    const latest = own.reduce(
+    const ownRequestEntries = view.entries.filter((entry) => entry.conversationId === id)
+    const latest = ownRequestEntries.reduce(
       (at, entry) =>
         entry.kind === 'pi.assistant' || entry.kind === 'pi.compaction' || entry.kind === 'pi.reset'
           ? Math.max(at, entry.id)
           : at,
       0,
     )
-    const source = lastAssistant(own)
+    const source = lastAssistant(ownRequestEntries)
     const saved = await harness.snapshot(ContextUsageDoc, id, context)
     const current = saved?.entry === latest && saved.at !== 0
     let tokens = current ? saved.tokens : source.message ? promptTokens(source.message.usage) : 0
     if (!current && source.stale && view.head) {
-      // Generation restates the system prompt and tools in effect before the head as its next request's baseline.
       const before = (
         await conversation.entries(
-          { maxEntryId: (view.head.id - 1) as EntryId },
+          { maxEntryId: offsetEntryId(view.head.id, -1) },
           1,
           undefined,
           context,
         )
       ).items[0]
-      const previous = before
+      const promptBaselineBeforeHead = before
         ? (await conversation.context(context, { at: before.id })).messages
         : []
-      tokens = estimateAfterHead(previous, view.messages)
+      tokens = estimateAfterHead(promptBaselineBeforeHead, view.messages)
     }
-    if (closed) return
     await harness.commit(async (tx) => {
-      if (closed) return
       const record = await tx.conversation(id)
       const previous = await tx.doc(ContextUsageDoc, id)
       if (record?.parent && latest === 0 && previous.at === 0) return
-      const { model } = await tx.doc(AgentDoc, id)
-      const window = model
-        ? host.modelRuntime.getModel(model.provider, model.modelId)?.contextWindow
-        : undefined
+      const window = await windowOf(tx, id)
       const at = current
         ? saved.at
         : source.message
@@ -94,66 +87,30 @@ export function contextBehavior(
     }, context)
   }
 
-  const schedule = (id: ConversationId) => {
-    const job = (pending.get(id) ?? Promise.resolve())
-      .then(() => reconcile(id))
-      .catch((error: unknown) => {
-        if (!closed) host.notice(`Conversation context: ${String(error)}`)
-      })
-      .finally(() => {
-        if (pending.get(id) === job) pending.delete(id)
-      })
-    pending.set(id, job)
-    return job
-  }
-
-  host.onOpen(async () => {
-    closed = false
-    stop?.()
-    // Not a reactor: context follows Pi's own assistant/head entries and agent document, not domain events.
-    stop = onCommit(host.harness(), (publication) => {
-      const ids = new Set<ConversationId>()
-      for (const change of publication.changes) {
-        if (
-          change.type === 'entry' &&
-          ['pi.assistant', 'pi.compaction', 'pi.reset'].includes(change.value.kind)
-        )
-          ids.add(change.value.conversationId)
-        if (
-          change.type === 'document' &&
-          change.conversationId !== undefined &&
-          change.record.kind === AgentDoc.definition.kind
-        )
-          ids.add(change.conversationId)
-      }
-      for (const id of ids) {
-        // oxlint-disable-next-line typescript/no-floating-promises -- schedule reports failures through host.notice.
-        void schedule(id)
-      }
-    })
-    // Bounded pages and one conversation at a time; do not hold up opening the harness.
-    backfill = (async () => {
-      let cursor: Cursor | undefined
-      do {
-        if (closed) return
-        const page = await host
-          .harness()
-          .commit((tx) => tx.scanConversations({}, 64, cursor), context)
-        for (const conversation of page.items) {
-          if (closed) return
-          await schedule(conversation.id)
-        }
-        cursor = page.next
-      } while (cursor !== undefined)
-    })().catch((error: unknown) => {
-      if (!closed) host.notice(`Conversation context backfill: ${String(error)}`)
-    })
-  })
-  host.onClose(async () => {
-    closed = true
-    stop?.()
-    stop = undefined
-    await backfill
-    await Promise.all(pending.values())
-  })
+  projection(
+    host,
+    {
+      name: 'context',
+      background: true,
+      stale: async (tx, { id, parent }) => {
+        const saved = await tx.doc(ContextUsageDoc, id)
+        const untouchedFork = !!parent && saved.at === 0 && saved.entry === undefined
+        return !untouchedFork && saved.window !== (await windowOf(tx, id))
+      },
+    },
+    (change, add) => {
+      if (
+        change.type === 'entry' &&
+        ['pi.assistant', 'pi.compaction', 'pi.reset'].includes(change.value.kind)
+      )
+        add(change.value.conversationId)
+      if (
+        change.type === 'document' &&
+        change.conversationId !== undefined &&
+        change.record.kind === AgentDoc.definition.kind
+      )
+        add(change.conversationId)
+    },
+    ([id]) => reconcile(id),
+  )
 }

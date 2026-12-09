@@ -6,7 +6,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { ProjectTrustStore } from '@earendil-works/pi-coding-agent'
-import { projectHome } from '../../server/project.ts'
+import { projectHome } from '../../lib/project-paths.ts'
 import { attach, temp, sourceCopy, cleanEnv, until, post as requestPost } from '../helpers.ts'
 
 const children: ChildProcess[] = []
@@ -31,6 +31,23 @@ export default defineExtension({ name: '${name}' })
 export const actions = { hello: async (args, ctx) => ({ args, value: '${value}', cwd: (await ctx.exec(process.execPath, ['-e', 'process.stdout.write(process.cwd())'])).stdout }) }`,
   )
 }
+
+it('prints usage for --help and exits 0', async () => {
+  const child = spawn(
+    process.execPath,
+    [join(import.meta.dirname, '../../bin/ultimate.ts'), '--help'],
+    { env: cleanEnv({}), stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  children.push(child)
+  let output = ''
+  child.stdout.on('data', (chunk) => {
+    output += chunk
+  })
+  const [code] = await once(child, 'exit')
+  expect(code).toBe(0)
+  expect(output).toMatch(/^Usage: ultimate \[dir\]/)
+  for (const option of ['--port', '--no-open', '--help']) expect(output).toContain(option)
+})
 
 it('prints a single-line error for a missing project', async () => {
   const userHome = await temp()
@@ -112,6 +129,6 @@ it('starts two project supervisors concurrently on distinct free ports and stora
   }
   expect(await post(urls[0], '/api/extensions/hello/actions/hello', 'hi')).toEqual({
     status: 200,
-    data: { result: { args: 'hi', value: 'live', cwd: projects[0] } },
+    data: { result: { args: 'hi', value: 'live', cwd: projects[0] }, rev: expect.any(Number) },
   })
 }, 60000)

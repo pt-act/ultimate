@@ -1,41 +1,50 @@
-/** `send()`: validating, admitting and logging a message, and starting its delivery. */
-import type { Context } from '@earendil-works/chord'
+import type { ConversationId, EntryId, TaskId, Tx } from '@earendil-works/pi-durable'
+import type { Context } from '@earendil-works/chord/context'
 import { defineDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
-import type { ConversationId, EntryId, TaskId } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { Standing } from '../subagents/api.ts'
-import { Messages, MessageSent } from './api.ts'
-import type { Question } from './api.ts'
+import { AskedCalls, Messages, MessageSent } from './api.ts'
+import type { Message, Question } from './api.ts'
 import type { Via } from './refs.ts'
 import { checkQuestions, gist, openQuestion } from './questions.ts'
-import { UserInputEvent } from '../../shared/events.ts'
+import { answerable, isOwed, replacedBy } from '../../lib/message-state.shared.ts'
+import { UserInputEvent, writerOf } from '../../shared/events.ts'
 import type { Device } from '../../shared/events.ts'
-import { resolveImages } from './images.ts'
-import type { ImagesRef } from './images.ts'
+import { resolveImages } from '../../lib/images.ts'
+import type { ImagesRef } from '../../lib/images.ts'
 import { append } from './log.ts'
-import { parentOf, resolve, senderName, starterOf } from './addresses.ts'
+import { parentOf, resolveRecipient, senderName, starterOf } from './addresses.ts'
 import { delivery } from './delivery.ts'
-import { notice } from './notice.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
-// The receipt commits with the message, closing the gap before api.memo records its id.
-const Sent = defineDoc<{ ids: Record<string, number> }>({
+const AtomicallyCommittedCallReceipts = defineDoc<{ ids: Record<string, number> }>({
   kind: 'board.sent-calls',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'task',
   initial: () => ({ ids: {} }),
 })
-// Pipeline requests outlive their calling task, so their receipts belong to the sender conversation.
-const Requests = defineDoc<{ ids: Record<string, number> }>({
+
+const ConversationRequestReceipts = defineDoc<{ ids: Record<string, number> }>({
   kind: 'board.requests',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
   fork: 'initial',
   initial: () => ({ ids: {} }),
 })
-/** An answer in a few characters: its picks (`1a 2b,c 3`) when the card numbered them, else its first line. */
+
+export async function receiptOf(
+  host: ExtensionHost,
+  call: { taskId: TaskId; callId: string },
+  ctx: Context,
+) {
+  return (await host.harness().snapshot(AtomicallyCommittedCallReceipts, call.taskId, ctx))?.ids[
+    call.callId
+  ]
+}
+
 const answerSummary = (text: string) => {
   const lines = text.split('\n').filter((line) => line.trim())
   const picks = lines.flatMap((line) => /^(\d+[a-z,]*)[.:]/.exec(line)?.[1] ?? [])
@@ -44,7 +53,7 @@ const answerSummary = (text: string) => {
 
 export async function send(
   host: ExtensionHost,
-  from: number | 'user',
+  from: ConversationId | 'user',
   input: {
     to: string
     text: string
@@ -52,57 +61,41 @@ export async function send(
     steer?: boolean
     re?: number
     images?: ImagesRef
-    /** Images belong to the caller, even when another conversation is credited as sender. */
-    imagesFrom?: ConversationId
-    /** The user's reply `re` dismisses that question instead of answering it. */
     dismiss?: boolean
-    /** With `to: 'user'`, the decisions the message asks, as its answer card shows them. */
     questions?: Question[]
   },
   ctx: Context,
   options: {
-    /** The sending tool call: its task-scoped receipt deduplicates admission. */
     taskId?: TaskId
     callId?: string
-    /** A pipeline's request id, deduplicated in the sender conversation. */
     requestId?: string
-    /** The user's answer or dismissal of open message `answerId`. */
     answerId?: number
-    /** Place it as a note, which starts no run; by default one-way messages to the sender's starter are notes. */
     note?: boolean
     device?: Device
-    /** The user's answer or dismissal settled by @ultimate on their behalf, from their input `via.entry`. */
     via?: Via
-    /** A branch's final answer routed as its report: the branch shows as awaiting its starter. */
     report?: boolean
-    /** The starter's final answer, this entry of its, routed down to the branch it answers. */
     routed?: EntryId
-    /** A branch's report that answers routed answers only. */
-    echo?: boolean
+    stillReports?: (tx: Tx) => Promise<boolean>
   } = {},
 ) {
   const { taskId, callId, requestId, answerId, device, via } = options
   if (requestId !== undefined && from !== 'user') {
-    const sent = await host.harness().snapshot(Requests, from as ConversationId, ctx)
+    const sent = await host.harness().snapshot(ConversationRequestReceipts, from, ctx)
     if (sent?.ids[requestId] !== undefined) return sent.ids[requestId]
   }
   if (taskId !== undefined) {
-    const sent = await host.harness().snapshot(Sent, taskId, ctx)
+    const sent = await host.harness().snapshot(AtomicallyCommittedCallReceipts, taskId, ctx)
     if (callId !== undefined && sent?.ids[callId] !== undefined) return sent.ids[callId]
   }
   const standing = await host.harness().snapshot(Standing, ROOT_CONVERSATION_ID, ctx)
   const primaryId = standing?.ultimate
-  // The primary agent's messages to a busy conversation almost always steer it: new scope, a decision, a stop.
-  const steer = input.steer ?? (from !== 'user' && from === primaryId)
-  // Checked before resolving, which may create a standing agent's conversation.
+
   const parent = from === 'user' ? undefined : await parentOf(host, from, ctx)
   const starter = parent ?? (await starterOf(host, from, ctx))
-  if (input.to === 'user') {
-    if (from !== primaryId && !(parent === undefined && starter !== undefined))
-      throw new Error(
-        'Only @ultimate and branches message the user; send this to the conversation that started you.',
-      )
-  }
+  if (input.to === 'user' && parent !== undefined)
+    throw new Error(
+      `A subagent answers the conversation that started it: give your final answer, or message #${parent}.`,
+    )
   if (!input.text.trim()) throw new Error('Message text must not be empty')
   if (input.questions !== undefined && (input.to !== 'user' || input.reply === false))
     throw new Error('questions go only with a reply-expected message to the user')
@@ -111,114 +104,106 @@ export async function send(
     throw new Error(
       `Subagents report to the conversation that started them: message only #${parent}. Your final answer reaches it anyway.`,
     )
-  const to = await resolve(host, input.to, from, ctx)
+  const to = await resolveRecipient(host, input.to, from, ctx)
+  const toOwnSubagent =
+    from !== 'user' && typeof to === 'number' && (await parentOf(host, to, ctx)) === from
+  if (input.reply === true && from !== 'user' && to !== 'user')
+    throw new Error(
+      'message is one-way, so leave out reply: true: send your message and end your turn. A conversation you started answers with its report; any other agent answers, if it does, with a message of its own. A child that needs a decision puts the question in its final answer.',
+    )
+  const steer =
+    input.steer ??
+    (answerId !== undefined || (from !== 'user' && (from === primaryId || toOwnSubagent)))
   const fromLabel = via
     ? `user (settled for them by @ultimate, from what they said in its chat)`
     : await senderName(host, from, ctx)
   const toLabel = await senderName(host, to, ctx)
+  const branchStarter = from === 'user' ? await starterOf(host, to, ctx) : starter
+  const watcherId =
+    branchStarter !== undefined && Object.values(standing ?? {}).includes(branchStarter)
+      ? branchStarter
+      : primaryId
+  const watcher =
+    watcherId === undefined ? undefined : await host.harness().conversation(watcherId, ctx)
   return host.harness().commit(async (tx) => {
-    const receipt = taskId === undefined ? undefined : await tx.doc(Sent, taskId)
+    const receipt =
+      taskId === undefined ? undefined : await tx.doc(AtomicallyCommittedCallReceipts, taskId)
     const requests =
       requestId === undefined || from === 'user'
         ? undefined
-        : await tx.doc(Requests, from as ConversationId)
+        : await tx.doc(ConversationRequestReceipts, from)
     if (requestId !== undefined && requests?.ids[requestId] !== undefined)
       return requests.ids[requestId]
     if (callId !== undefined && receipt?.ids[callId] !== undefined) return receipt.ids[callId]
+    const stillTakes = (m: Message) => (input.dismiss ? openQuestion(m) : answerable(m))
+    let answersReplaced: number | undefined
     if (answerId !== undefined) {
       const original = (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages.find(
         (m) => m.id === answerId,
       )
-      if (!original || !openQuestion(original))
-        throw new Error('These questions are no longer open')
+      if (!original || !stillTakes(original)) throw new Error('These questions are no longer open')
+      answersReplaced = replacedBy(original)
     }
-    if (input.images !== undefined && from === 'user')
-      throw new Error('your images go along with what you submit, not with a message')
-    const images =
-      input.images === undefined
-        ? undefined
-        : await resolveImages(tx, input.imagesFrom ?? (from as ConversationId), input.images)
-    // Only a Reply answers a question to the user, and only the one it replies to; a dismissal closes it unanswered.
+    let images: Message['images']
+    if (input.images !== undefined) {
+      if (from === 'user')
+        throw new Error('your images go along with what you submit, not with a message')
+      images = await resolveImages(tx, from, input.images)
+    }
+
     if (from === 'user' && input.re !== undefined)
       for (const m of (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages)
-        if (openQuestion(m) && m.id === input.re) m.state = input.dismiss ? 'dismissed' : 'answered'
+        if (m.id === input.re && stillTakes(m)) m.state = input.dismiss ? 'dismissed' : 'answered'
     let re = input.re
-    if (from !== 'user' && input.reply !== false) {
-      const log = await tx.doc(Messages, ROOT_CONVERSATION_ID)
-      // Only a message the agent has read is owed; one still queued is unread and gets its own turn.
-      const pending = log.messages.find(
-        (m) => m.to === from && m.from === to && m.reply && m.state === 'delivered',
+    if (from !== 'user' && to === 'user') {
+      const owedToUser = (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages.find(
+        (m) => m.to === from && m.from === 'user' && isOwed(m),
       )
-      // A message to the user who is owed an answer is that answer, with its questions and images.
-      if (pending && to === 'user') {
-        pending.state = 'answered'
-        re = pending.id
+      if (owedToUser) {
+        owedToUser.state = 'answered'
+        re = owedToUser.id
       }
-      // An agent messaging a sender whose message it has read and owes an answer is answering: this becomes the reply,
-      // and that message's delivery, seeing it answered, keeps the final answer local.
-      else if (pending) {
-        pending.state = 'answered'
-        const response = await append(tx, {
-          from,
-          to,
-          text: input.text,
-          reply: false,
-          re: pending.id,
-          state: 'sent',
-          ...(callId === undefined ? {} : { call: callId }),
-          ...(images ? { images } : {}),
-        })
-        await tx.createTask(
-          delivery(host),
-          {
-            message: pending,
-            steer: false,
-            note: false,
-            fromLabel: toLabel,
-            toLabel: fromLabel,
-            reply: { message: response, failed: false },
-          },
-          {
-            conversationId: ROOT_CONVERSATION_ID,
-            ownership: { kind: 'conversation' },
-            background: true,
-          },
-        )
-        if (receipt && callId !== undefined) receipt.ids[callId] = response.id
-        if (requests && requestId !== undefined) requests.ids[requestId] = response.id
-        return response.id
-      }
+    }
+    let { report, note } = options
+    if (report && options.stillReports && !(await options.stillReports(tx))) {
+      report = false
+      note = true
     }
     const message = await append(tx, {
       from,
       to,
       text: input.text,
-      reply: input.reply ?? true,
+      reply: input.reply === true || ((from === 'user' || to === 'user') && input.reply !== false),
       state: to === 'user' ? 'delivered' : 'sent',
       ...(re === undefined ? {} : { re }),
       ...(callId === undefined ? {} : { call: callId }),
       ...(images ? { images } : {}),
       ...(questions ? { questions } : {}),
-      ...(options.report ? { report: true as const } : {}),
-      ...(options.routed !== undefined ? { routed: options.routed } : {}),
-      ...(options.echo ? { echo: true as const } : {}),
+      ...(report ? { report: true as const } : {}),
+      ...(options.routed === undefined ? {} : { routed: options.routed }),
       ...(via ? { via } : {}),
+      ...(from === 'user' && !via && device ? writerOf(device) : {}),
     })
-    await host.emit(tx, MessageSent, {
-      message: message.id,
-      from,
-      to,
-      reply: message.reply,
-      steer,
-    })
-    if (primaryId !== undefined) {
-      const asked = to === 'user' && message.reply && from !== primaryId && typeof from === 'number'
+    if (to === 'user' && message.reply && typeof from === 'number' && callId !== undefined)
+      (await tx.doc(AskedCalls, from)).calls.push(callId)
+    const askerKeepsOneCard =
+      to === 'user' &&
+      message.reply &&
+      typeof from === 'number' &&
+      !Object.values(standing ?? {}).includes(from)
+    if (askerKeepsOneCard)
+      for (const m of (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages)
+        if (m.from === from && m.id !== message.id && openQuestion(m)) {
+          m.state = 'dismissed'
+          m.closed = { replacedBy: message.id }
+        }
+    if (watcherId !== undefined) {
+      const asked = to === 'user' && message.reply && from !== watcherId && typeof from === 'number'
       const answered =
-        from === 'user' && answerId !== undefined && typeof to === 'number' && to !== primaryId
+        from === 'user' && answerId !== undefined && typeof to === 'number' && to !== watcherId
       const notification = asked
         ? {
             kind: 'board.asked' as const,
-            // What the pointer shows outlives the capped message log.
             data: {
               message: message.id,
               from,
@@ -243,26 +228,32 @@ export async function send(
                     }),
               },
               content: via
-                ? `You settled #${to}'s questions (message ${answerId}) for the user${input.dismiss ? ', closed without an answer' : ''}.`
+                ? `${watcherId === primaryId ? 'You' : '@ultimate'} settled #${to}'s questions (message ${answerId}) for the user${input.dismiss ? ', closed without an answer' : ''}.`
                 : input.dismiss
                   ? `The user dismissed #${to}'s questions (message ${answerId}).`
                   : `The user answered #${to}'s questions (message ${answerId}):\n${input.text}`,
             }
           : undefined
-      if (notification)
-        await tx.createTask(
-          notice(host),
-          { to: primaryId, ...notification },
-          {
-            conversationId: primaryId,
-            ownership: { kind: 'conversation' },
-            background: true,
-          },
-        )
+      if (notification && watcher) {
+        const { kind, data, content } = notification
+        await watcher.admit(tx, {
+          type: 'write',
+          requestId: `${kind}:${data.message}`,
+          entry: { kind, data, model: [{ role: 'user', content, timestamp: Date.now() }] },
+        })
+      }
     }
-    // The user's answer or dismissal is their input to the asker; the message's `entry` names it once delivered. One
-    // @ultimate settled for them is not: their chat input that it came from counted already.
-    if (from === 'user' && answerId !== undefined && typeof to === 'number' && !via)
+    await host.emit(tx, MessageSent, {
+      message: message.id,
+      from,
+      to,
+      reply: message.reply,
+      steer,
+    })
+
+    const userAnswerNotAlreadyCountedInChat =
+      from === 'user' && answerId !== undefined && typeof to === 'number' && !via
+    if (userAnswerNotAlreadyCountedInChat)
       await host.emit(tx, UserInputEvent, {
         conversation: to,
         kind: input.dismiss ? 'dismiss' : 'answer',
@@ -276,9 +267,10 @@ export async function send(
         {
           message,
           steer,
-          note: options.note ?? (starter === to && input.reply === false),
+          note: note ?? starter === to,
           fromLabel,
           toLabel,
+          ...(answersReplaced === undefined ? {} : { answersReplaced }),
         },
         {
           conversationId: ROOT_CONVERSATION_ID,

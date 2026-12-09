@@ -1,48 +1,60 @@
+import type {
+  Conversation,
+  ConversationId,
+  Cursor,
+  EntryId,
+  Tx,
+  JsonObject,
+} from '@earendil-works/pi-durable'
 import { existsSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { loadSkillsFromDir, parseFrontmatter } from '@earendil-works/pi-coding-agent'
 import {
   defineDoc,
-  defineEntry,
   defineExtension,
   defineTool,
+  LiveDoc,
   ROOT_CONVERSATION_ID,
 } from '@earendil-works/pi-durable'
 import { obj } from '@earendil-works/pi-schema'
 import { strEnum } from '../../lib/schema.ts'
+import { meansNone, settled } from '../../lib/errors.shared.ts'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
-import type { Conversation, ConversationId } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { isolatable } from '../../lib/git.ts'
 import { writeJson } from '../../lib/json-file.ts'
-import { readSettings, updateSettings, userSettingsPath } from '../../lib/settings.ts'
-import type { JsonObject } from '@earendil-works/pi-durable'
+import { providerKeyStandsIn } from '../../lib/openai.ts'
+import { secretMetadata } from '../../lib/secrets.ts'
+import {
+  extensionLists,
+  readSettings,
+  toggleExtension,
+  updateSettings,
+  userSettingsPath,
+} from '../../lib/settings.ts'
 import type { ExtensionAction } from '../../server/actions.ts'
 import { SubagentsApi } from '../subagents/api.ts'
 import { LineageApi } from '../lineage/api.ts'
 import { WorkspacesApi } from '../workspaces/api.ts'
 import { implementAction } from '../../lib/actions.ts'
-import { contractOutline } from '../../lib/api-files.ts'
 import {
-  AdoptProjectSetupAction,
   ChooseAction,
-  DecideAction,
-  DetailsAction,
   DismissAction,
-  ExtensionsAction,
   FirstRunDoneAction,
   HelpAction,
-  SetExtensionAction,
   StartAction,
   StartsDoc,
   StatusAction,
   WalkthroughAction,
 } from './refs.ts'
+import { StartEntry, WalkthroughEntry, ChoiceEntry } from './entries.shared.ts'
+import { safeToRerun } from '../../lib/replay.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
-export const Starts = defineDoc<{ roots: Record<string, number>; dismissed?: boolean }>({
+export const Starts = defineDoc<{ roots: Record<string, ConversationId>; dismissed?: boolean }>({
   kind: StartsDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -51,7 +63,7 @@ export const Starts = defineDoc<{ roots: Record<string, number>; dismissed?: boo
 })
 const ChoiceRequests = defineDoc<{ payloads: Record<string, JsonObject> }>({
   kind: 'onboarding.choice-requests',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -59,45 +71,23 @@ const ChoiceRequests = defineDoc<{ payloads: Record<string, JsonObject> }>({
   initial: () => ({ payloads: {} }),
 })
 export const docs = [Starts]
-export const StartEntry = defineEntry<{
-  root: number
-  instructions?: string
-  facts: {
-    project: { name: string; path: string }
-    firstRun: boolean
-    projectUndecided: boolean
-    gitReason?: string
-    root: number
-    rootEmpty: boolean
-  }
-}>('onboarding.start')
-export const WalkthroughEntry = defineEntry<Record<string, never>>('walkthrough.start')
 
-function lists(value: JsonObject) {
-  const extensions = value.extensions ?? {}
-  if (typeof extensions !== 'object' || Array.isArray(extensions))
-    throw new Error('extensions must be a JSON object')
-  const result = extensions
-  for (const key of ['enable', 'disable']) {
-    const names = result[key]
-    if (
-      names !== undefined &&
-      (!Array.isArray(names) || names.some((name) => typeof name !== 'string'))
+async function missingSecrets(host: ExtensionHost, chosen: Record<string, boolean>) {
+  const declared = host
+    .extensions()
+    .filter((extension) => chosen[extension.name] && extension.enabled)
+    .flatMap((extension) => extension.server?.secrets ?? [])
+    .filter(
+      ({ name, provider }) =>
+        !process.env[name] && !(provider && providerKeyStandsIn(host.modelRuntime, provider)),
     )
-      throw new Error(`extensions.${key} must be an array of names`)
-  }
-  value.extensions = result
-  return result
+  if (!declared.length) return []
+  const stored = new Set((await secretMetadata(host.userHome)).map((secret) => secret.name))
+  return [...new Set(declared.map(({ name }) => name))]
+    .filter((name) => !stored.has(name))
+    .toSorted()
 }
-function toggle(extensions: JsonObject, name: string, enabled: boolean) {
-  const key = enabled ? 'enable' : 'disable'
-  const opposite = enabled ? 'disable' : 'enable'
-  extensions[key] = [...new Set([...((extensions[key] as string[]) ?? []), name])]
-  if (extensions[opposite] !== undefined)
-    extensions[opposite] = (extensions[opposite] as string[]).filter((entry) => entry !== name)
-}
-/** Names of the project's own agents and skills, read but never loaded, so an undecided project can show them. */
-async function adds(projectRoot: string) {
+async function inspectResourceNames(projectRoot: string) {
   const directory = join(projectRoot, '.ultimate/agents')
   const files = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
@@ -108,15 +98,11 @@ async function adds(projectRoot: string) {
       .filter((file) => file.endsWith('.md'))
       .toSorted()
       .map(async (file) => {
-        try {
-          const { name } = parseFrontmatter(
-            await readFile(join(directory, file), 'utf8'),
-          ).frontmatter
-          if (typeof name === 'string' && name.trim()) return name.trim()
-        } catch {
-          // An invalid definition still shows by its file name; the subagents extension reports the error.
-        }
-        return basename(file, '.md')
+        const definition = await readFile(join(directory, file), 'utf8')
+          .then((text) => parseFrontmatter(text))
+          .catch(meansNone)
+        const name = definition?.frontmatter.name
+        return typeof name === 'string' && name.trim() ? name.trim() : basename(file, '.md')
       }),
   )
   const skills = loadSkillsFromDir({
@@ -125,17 +111,17 @@ async function adds(projectRoot: string) {
   })
     .skills.map((skill) => skill.name)
     .toSorted()
-  return { agents, skills, ...(await declared(join(projectRoot, '.ultimate/settings.json'))) }
+  return {
+    agents,
+    skills,
+    ...(await declaredExtensionChoices(join(projectRoot, '.ultimate/settings.json'))),
+  }
 }
 
 const names = (value: unknown) =>
   Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string') : []
 
-/**
- * The extension names a settings file enables and disables, read only to show them: a project's settings apply once
- * the project is chosen, so the host's gated settings are empty until then.
- */
-async function declared(path: string) {
+async function declaredExtensionChoices(path: string) {
   try {
     const { extensions } = JSON.parse(await readFile(path, 'utf8')) as {
       extensions?: { enable?: unknown; disable?: unknown }
@@ -148,7 +134,30 @@ async function declared(path: string) {
 
 const marker = (userHome: string) => join(userHome, '.ultimate/onboarding.json')
 
-/** The walkthrough's model fact: @ultimate's model and context window, so beat 4 can recommend 1M+. */
+async function answeredSuccessfullySince(tx: Tx, conversationId: ConversationId, from: EntryId) {
+  let cursor: Cursor | undefined
+  do {
+    const page = await tx.scanEntries(
+      { conversationId, minEntryId: from, order: 'ascending' },
+      100,
+      cursor,
+    )
+    if (
+      page.items.some((entry) => {
+        const message = entry.model?.[0]
+        return (
+          message?.role === 'assistant' &&
+          message.stopReason !== 'error' &&
+          message.stopReason !== 'aborted'
+        )
+      })
+    )
+      return true
+    cursor = page.next
+  } while (cursor)
+  return false
+}
+
 async function modelLine(host: ExtensionHost, conversation: Conversation) {
   const ref = (await conversation.agent(context)).model
   const model = (await host.models()).find(
@@ -165,9 +174,6 @@ export const userActions = [
   'walkthrough',
   'help',
   'choose',
-  'decide',
-  'setExtension',
-  'adoptProjectSetup',
   'applyFirstRun',
   'firstRunDone',
 ]
@@ -192,7 +198,7 @@ export const actions: Record<string, ExtensionAction> = {
     return { id }
   }),
   start: implementAction(StartAction, async (args, { host, conversationId }) => {
-    const input = args as { root?: number; instructions?: string } | null
+    const input = args as { root?: ConversationId; instructions?: string } | null
     if (
       input !== null &&
       (typeof input !== 'object' ||
@@ -205,12 +211,29 @@ export const actions: Record<string, ExtensionAction> = {
     const root =
       input?.root ??
       (conversationId === undefined ? undefined : await lineage.rootOf(conversationId, context)) ??
-      1
+      ROOT_CONVERSATION_ID
     const harness = host.harness()
+    const requestId = `onboarding:${root}`
     const existing = (await harness.snapshot(Starts, ROOT_CONVERSATION_ID, context))?.roots[
       String(root)
     ]
-    if (existing !== undefined) return { id: existing }
+    if (existing !== undefined) {
+      const conversation = (await harness.conversation(existing, context))!
+      await harness.commit(async (tx) => {
+        const sent = await tx.submissionByRequest(conversation.id, requestId)
+        const { run, runFailure } = await tx.doc(LiveDoc, conversation.id)
+        if (
+          sent?.status !== 'unanswered' ||
+          sent.entry === undefined ||
+          run !== undefined ||
+          !['no_model', 'model_error'].includes(runFailure?.reason ?? '') ||
+          (await answeredSuccessfullySince(tx, conversation.id, sent.entry))
+        )
+          return
+        await conversation.admit(tx, { type: 'continue' })
+      }, context)
+      return { id: existing }
+    }
     if ((await lineage.rootOf(root, context)) !== root) throw new Error('Expected a project root')
     const id = await host.need(SubagentsApi).standing('ultimate', context)
     const project = await host.projectSetup()
@@ -222,8 +245,7 @@ export const actions: Record<string, ExtensionAction> = {
       ...('reason' in checkout ? { gitReason: checkout.reason } : {}),
       root,
       rootEmpty: await harness.commit(
-        async (tx) =>
-          !(await tx.scanEntries({ conversationId: root as ConversationId }, 1)).items.length,
+        async (tx) => !(await tx.scanEntries({ conversationId: root }, 1)).items.length,
         context,
       ),
     }
@@ -233,7 +255,7 @@ export const actions: Record<string, ExtensionAction> = {
       {
         type: 'input',
         content: [
-          'Onboarding started.',
+          'Onboarding started. Follow the how-ultimate-works skill: its walkthrough, then the project setup.',
           await modelLine(host, conversation),
           `Project: ${facts.project.name}`,
           `Path: ${facts.project.path}`,
@@ -247,7 +269,7 @@ export const actions: Record<string, ExtensionAction> = {
           kind: StartEntry.kind,
           data: { root, ...(instructions === undefined ? {} : { instructions }), facts },
         },
-        requestId: `onboarding:${root}`,
+        requestId,
         whenBusy: 'followUp',
       },
       context,
@@ -291,6 +313,7 @@ export const actions: Record<string, ExtensionAction> = {
     const { card, toolCallId } = args
     let payload: JsonObject
     let summary: string
+    let missing: string[] = []
     if (card === 'extensions') {
       const choices = args.extensions
       if (
@@ -320,11 +343,12 @@ export const actions: Record<string, ExtensionAction> = {
         ? 'Git is ready'
         : 'Let @ultimate set up Git: write a project-appropriate .gitignore and make the first commit without secrets, dependencies, build output or generated files. Do not add a remote or push.'
     } else throw new Error('Expected extensions, project with local, or git with initialize')
-    // Keep competing tabs serialized through settings reloads, including the gap before submit.
-    const queue = host.resource('onboarding.choose', () => ({ tail: Promise.resolve() }))
-    const operation = queue.tail.then(async () => {
+    const sharedChoiceQueue = host.resource('onboarding.choose', () => ({
+      tail: Promise.resolve(),
+    }))
+    const operation = sharedChoiceQueue.tail.then(async () => {
       const harness = host.harness()
-      const id = conversationId as ConversationId
+      const id = conversationId
       const requestId = `onboarding-choice:${toolCallId}`
       const existing = await harness.commit((tx) => tx.submissionByRequest(id, requestId), context)
       if (existing) {
@@ -335,11 +359,11 @@ export const actions: Record<string, ExtensionAction> = {
       const conversation = await harness.conversation(id, context)
       if (!conversation) throw new Error('Conversation not found')
       if (!existing) {
-        if (card === 'extensions')
+        if (card === 'extensions') {
           await actions.applyFirstRun({ extensions: payload.extensions! }, actionContext)
-        else if (card === 'project') await actions.decide({ local: payload.local! }, actionContext)
+          missing = await missingSecrets(host, payload.extensions as Record<string, boolean>)
+        } else if (card === 'project') await host.setProjectDecision(payload.local === true)
         else if (payload.initialize) await host.need(WorkspacesApi).setupGit()
-        // Persist the payload before admission: queued submissions have no transcript entry yet.
         await harness.commit(async (tx) => {
           ;(await tx.doc(ChoiceRequests, id)).payloads[toolCallId] = payload
         }, context)
@@ -347,8 +371,11 @@ export const actions: Record<string, ExtensionAction> = {
       await conversation.submit(
         {
           type: 'input',
-          content: `Setup choice (${card}): ${summary}`,
-          entry: { kind: ChoiceEntry.kind, data: { card, summary, toolCallId } },
+          content: `Setup choice (${card}): ${summary}${missing.length ? `\nMissing keys: ${missing.join(', ')}. Ask the user in one line to add them with the Add buttons on this card.` : ''}`,
+          entry: {
+            kind: ChoiceEntry.kind,
+            data: { card, summary, toolCallId, ...(missing.length ? { missing } : {}) },
+          },
           requestId,
           whenBusy: 'followUp',
         },
@@ -356,26 +383,19 @@ export const actions: Record<string, ExtensionAction> = {
       )
       return { sent: true }
     })
-    queue.tail = operation.then(
-      () => {},
-      () => {
-        // This caller receives its failure; the next choice must still be able to retry.
-      },
-    )
+    sharedChoiceQueue.tail = settled(operation)
     return operation
   }),
   status: implementAction(StatusAction, async (_args, { host }) => {
     const folders = await host.projectExtensions()
-    // `"onboarding": false` in the user's settings: an experienced machine skips the first run and Start here.
     const off = (await readSettings(userSettingsPath(host.userHome))).onboarding === false
     return {
       firstRun: !off && !existsSync(marker(host.userHome)),
       off,
       project: await host.projectSetup(),
-      // The user's own lists, for the first run's checkboxes.
-      user: await declared(userSettingsPath(host.userHome)),
+      user: await declaredExtensionChoices(userSettingsPath(host.userHome)),
       adds: {
-        ...(await adds(host.projectRoot)),
+        ...(await inspectResourceNames(host.projectRoot)),
         extensions: folders.filter((entry) => !entry.replaces).map((entry) => entry.name),
         replaces: folders.filter((entry) => entry.replaces).map((entry) => entry.name),
       },
@@ -385,11 +405,6 @@ export const actions: Record<string, ExtensionAction> = {
     await writeJson(marker(host.userHome), { firstRunDone: true })
     return { firstRun: false }
   }),
-  /**
-   * The first run's choices in one step: checked names join the user's `extensions.enable` (and leave `disable`),
-   * unchecked names join `disable`; `local`, when given, is the project decision. Records the first run, then applies
-   * it all with one reload.
-   */
   applyFirstRun: async (args, { host }) => {
     const choices =
       args && typeof args === 'object' && !Array.isArray(args) ? args.extensions : undefined
@@ -407,120 +422,18 @@ export const actions: Record<string, ExtensionAction> = {
       )
     const { local } = args as { local?: boolean }
     await updateSettings(userSettingsPath(host.userHome), (value) => {
-      const extensions = lists(value)
+      const extensions = extensionLists(value)
       for (const [name, enabled] of Object.entries(choices as Record<string, boolean>))
-        toggle(extensions, name, enabled)
+        toggleExtension(extensions, name, enabled)
     })
     await writeJson(marker(host.userHome), { firstRunDone: true })
     if (local === undefined) await host.reloadExtensions()
     else await host.setProjectDecision(local)
     return { firstRun: false }
   },
-  decide: implementAction(DecideAction, async (args, { host }) => {
-    if (!args || typeof args !== 'object' || Array.isArray(args) || typeof args.local !== 'boolean')
-      throw new Error('local must be a boolean')
-    await host.setProjectDecision(args.local)
-    return { project: await host.projectSetup() }
-  }),
-  setExtension: implementAction(SetExtensionAction, async (args, { host }) => {
-    if (
-      !args ||
-      typeof args !== 'object' ||
-      Array.isArray(args) ||
-      typeof args.name !== 'string' ||
-      !args.name.trim() ||
-      typeof args.enabled !== 'boolean' ||
-      (args.scope !== 'project' && args.scope !== 'user')
-    )
-      throw new Error('Expected name, enabled boolean, and scope project or user')
-    if (args.scope === 'project' && (await host.projectSetup()).decision !== true)
-      throw new Error("Choose this project's local setup before changing project extensions")
-    const path = join(
-      args.scope === 'project' ? host.projectRoot : host.userHome,
-      '.ultimate/settings.json',
-    )
-    await updateSettings(path, (value) =>
-      toggle(lists(value), args.name as string, args.enabled as boolean),
-    )
-    await host.reloadExtensions()
-    return { ok: true }
-  }),
-  adoptProjectSetup: implementAction(AdoptProjectSetupAction, async (_args, { host }) => {
-    if ((await host.projectSetup()).decision !== true)
-      throw new Error("Choose this project's local setup before adopting project extensions")
-    const project = lists(await host.projectSettings())
-    if (
-      !(project.enable as string[] | undefined)?.length &&
-      !(project.disable as string[] | undefined)?.length
-    )
-      return { ok: true }
-    const path = userSettingsPath(host.userHome)
-    await updateSettings(path, (value) => {
-      const extensions = lists(value)
-      for (const [key, enabled] of [
-        ['enable', true],
-        ['disable', false],
-      ] as const)
-        for (const name of (project[key] as string[]) ?? []) toggle(extensions, name, enabled)
-    })
-    await host.reloadExtensions()
-    return { ok: true }
-  }),
-  details: implementAction(DetailsAction, async (args, { host }) => {
-    const name = args && typeof args === 'object' && !Array.isArray(args) ? args.name : undefined
-    const folder = host.extensions().find((entry) => entry.name === name)
-    if (typeof name !== 'string' || !folder)
-      throw new Error(`Unknown extension ${JSON.stringify(name)}`)
-    const { apis } = host.catalogue()
-    const matching = (pick: (api: (typeof apis)[number]) => boolean) =>
-      apis.filter(pick).map((api) => api.name)
-    return {
-      ...(await contractOutline(folder)),
-      provides: matching((api) => api.provider === name),
-      declares: matching((api) => api.owner === name && api.provider !== name),
-      needs: matching((api) => api.needs.includes(name)),
-      wants: matching((api) => api.wants.includes(name)),
-    }
-  }),
-  extensions: implementAction(ExtensionsAction, async (_args, { host }) => {
-    const project = await host.projectExtensions()
-    return Promise.all(
-      [
-        ...host
-          .extensions()
-          .filter((entry) => !project.some((folder) => folder.name === entry.name)),
-        ...project,
-      ].map(async (entry) => {
-        const readme = await readFile(join(entry.path, 'README.md'), 'utf8').catch(
-          (error: NodeJS.ErrnoException) => {
-            if (error.code !== 'ENOENT') throw error
-            return ''
-          },
-        )
-        const paragraph =
-          readme
-            .replace(/^#+ .*\n+/u, '')
-            .trim()
-            .split(/\n\s*\n/u)[0] ?? ''
-        return {
-          name: entry.name,
-          source: entry.source,
-          ...(entry.replaces ? { replaces: entry.replaces } : {}),
-          enabled: entry.enabled,
-          layer: entry.layer,
-          readme: paragraph.match(/^.*?[.!?](?:\s|$)/su)?.[0].trim() ?? paragraph,
-        }
-      }),
-    )
-  }),
 }
 
-export const ChoiceEntry = defineEntry<{ card: string; summary: string; toolCallId: string }>(
-  'onboarding.choice',
-)
-
 export default function onboarding(host: ExtensionHost) {
-  // Core, always on; resolved where they are called, declared here so the catalogue lists them.
   host.need(LineageApi)
   host.need(SubagentsApi)
   host.need(WorkspacesApi)
@@ -535,8 +448,9 @@ export default function onboarding(host: ExtensionHost) {
         parameters: obj({
           card: strEnum(['extensions', 'project', 'git']),
         }),
-        // Read-only inspection: repeating a card changes no state.
-        replay: 'safe',
+        ...safeToRerun(
+          'a rerun shows the same card again; reading the trust decision only creates its lock file',
+        ),
         async execute({ card }) {
           const project = await host.projectSetup()
           if (card === 'project' && (!project.config || project.decision !== null))
@@ -552,7 +466,7 @@ export default function onboarding(host: ExtensionHost) {
             card === 'git' && checkout && 'reason' in checkout
               ? checkout.reason
               : card === 'project'
-                ? `Project has a .ultimate/ setup; undecided. ${JSON.stringify(await adds(host.projectRoot))}`
+                ? `Project has a .ultimate/ setup; undecided. ${JSON.stringify(await inspectResourceNames(host.projectRoot))}`
                 : 'Choose recommended extensions. Settings apply only when the user continues.'
           return { output: [{ type: 'text', text }] }
         },

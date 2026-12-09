@@ -1,36 +1,50 @@
-import { readFile, realpath } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
-import { compareExtensions, discoverExtensions } from './discovery.ts'
-import { decisionRoot, projectSetup, projectSettings, projectDiagnostics } from './project-setup.ts'
-import { ProjectTrustStore } from '@earendil-works/pi-coding-agent'
-import { discoveryRoots, projects } from './project.ts'
-import type { ProjectInfo } from './project.ts'
-import { extensionSettingsFiles } from './extension-settings.ts'
-import { watchRoots } from './watch-roots.ts'
-import { actionExec } from './actions.ts'
-import type { ExtensionAction } from './actions.ts'
-import type { JsonValue } from '@earendil-works/chord'
-import { join, resolve } from 'node:path'
 import type {
+  ConversationId,
   ConversationDocToken,
   Extension,
   Harness,
   JsonObject,
 } from '@earendil-works/pi-durable'
+import { readFile, realpath } from 'node:fs/promises'
+import { existsSync, lstatSync, watch as watchDirectory } from 'node:fs'
+import { compareExtensions, discoverExtensions, webFacet } from '../lib/discovery.ts'
+import {
+  decisionRoot,
+  projectSetup,
+  projectSettings,
+  projectDiagnostics,
+} from '../lib/project-setup.ts'
+import { ProjectTrustStore } from '@earendil-works/pi-coding-agent'
+import { projects } from './project.ts'
+import { discoveryRoots } from '../lib/project-paths.ts'
+import type { ProjectInfo } from './project.ts'
+import { extensionSettingsFiles } from '../lib/extension-settings.ts'
+import { watchRoots } from './watch-roots.ts'
+import { actionExec } from './actions.ts'
+import type { ExtensionAction } from './actions.ts'
+import type { JsonValue } from '@earendil-works/chord/json'
+import { join, relative, resolve } from 'node:path'
+import { corePath } from '../lib/layers.ts'
 import type { ViteDevServer } from 'vite-plus'
 import type { ConversationSummary, ExtensionInfo, SystemInfo } from '../shared/protocol.ts'
 import type { PreparedHost } from './harness.ts'
 import { Metadata } from './metadata.ts'
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import { AgentDoc, LiveDoc } from '@earendil-works/pi-durable'
-import type { ConversationId } from '@earendil-works/pi-durable'
 import type { Access } from './request-security.ts'
-import { EventFeed, eventLog } from './events.ts'
+import type { Viewers } from './viewers.ts'
+import { EventFeed, eventLog, eventStatusReader, uiChange } from './events.ts'
+import { contractOutline } from '../lib/api-files.ts'
 import type { EventHost } from './events.ts'
 import { extensionApis } from './extension-apis.ts'
 import type { TraceReader } from './trace.ts'
 import type { Api, Catalogue } from '../shared/extension-api.ts'
-import type { Device } from '../shared/events.ts'
+import { inExtensionTests } from '../shared/extension-api.ts'
+import { secretMetadata } from '../lib/secrets.ts'
+import { ChangedEvent, writerOf } from '../shared/events.ts'
+import type { Device, UiSource } from '../shared/events.ts'
+import { inProcess, isMissing, meansNone } from '../lib/errors.shared.ts'
+import { closeOnWatchError } from '../lib/watch.ts'
 
 export type ExtensionHost = Pick<
   PreparedHost,
@@ -41,6 +55,7 @@ export type ExtensionHost = Pick<
   | 'modelRuntime'
   | 'settings'
   | 'build'
+  | 'images'
   | 'uiState'
   | 'scanSubmissions'
   | 'models'
@@ -49,86 +64,68 @@ export type ExtensionHost = Pick<
   | 'chapter'
 > & {
   access: Pick<Access, 'allow'>
-  notice(message: string): void
-  /**
-   * Provide the service of `api`. Facet scope only: staged until the facet installs, replaced on reload, kept when a
-   * reload fails, and removed when the facet is disabled, removed or closed.
-   */
+  viewers: Pick<Viewers, 'identify'>
+  notice(message: string, options?: { untilSecretSet?: string }): void
   implement<S>(api: Api<string, S>, value: NoInfer<S>): void
-  /** A handle to the current provider of `api`; throws while none is enabled, except during facet setup. */
   need<S>(api: Api<string, S>): S
-  /** A handle to the current provider of `api`, or undefined while none is enabled. */
   want<S>(api: Api<string, S>): S | undefined
-  /** Who provides, needs and wants each API, plus missing providers and dependency cycles. */
   catalogue(): Catalogue
-  /** The recorded calls: services, actions, reactor runs and tools. */
   trace: TraceReader
   resource<T>(key: string, create: () => T): T
-  /** Run `callback` each time the harness opens, at once when it is open; the server serves once it settles. */
-  onOpen(callback: () => Promise<void>): void
-  /** Run `callback` each time before the harness closes while the process stays: on a core swap. */
-  onRelease(callback: () => Promise<void>): void
+  onOpen(callback: Opener): void
   onClose(cleanup: () => Promise<void>): void
-  /** Run `callback` each time an extension's server facet fails to load, with its name and error; facet-scoped. */
   onLoadError(callback: (name: string, error: string) => void): void
+  onBeforeLoad(callback: () => Promise<void>): void
+  coreChanged(): boolean
   harness(): Harness
   system(): SystemInfo
-  /** Summaries of every conversation, as the web's conversation list shows them; empty until the harness is open. */
   conversations(): ConversationSummary[]
-  /** Read JSON manifests in the user's central project homes, never another project's SQLite; unknown roots remain absent. Includes this home and live supervisor URLs. */
   projects(): Promise<ProjectInfo[]>
-  /** Discovered extensions, including disabled project folders, with effective deciding layers. */
   extensions(): ExtensionInfo[]
-  /** Project setup availability, the decision of the root (a linked worktree's main checkout), and capped README. */
   projectSetup(): ReturnType<typeof projectSetup>
-  /** Parsed project settings only after a local decision; otherwise empty. Invalid JSON reports a notice and returns empty. */
   projectSettings(): Promise<JsonObject>
-  /** Read-only inventory of project folders, including replacements of active extensions. */
   projectExtensions(): Promise<ExtensionInfo[]>
-  /** Remember the local/global choice and apply it through the live settings reload path. */
   setProjectDecision(local: boolean): Promise<void>
-  /** Apply settings writes to the registry, browser facets, and styles before returning. */
   reloadExtensions(): Promise<void>
-  /** Call an installed extension action on behalf of a conversation; rejects user-only actions. */
   invoke(
     name: string,
     action: string,
     args: JsonValue,
     signal: AbortSignal,
-    conversationId?: number,
+    conversationId?: ConversationId,
   ): Promise<unknown>
   doc(kind: string): ConversationDocToken<JsonObject> | undefined
   metadata: typeof Metadata
 } & EventHost
-const runOpener = (callback: () => Promise<void>) =>
-  callback().catch((error: unknown) => console.error('Extension onOpen:', error))
-const runReleaser = (callback: () => Promise<void>) =>
-  callback().catch((error: unknown) => console.error('Extension onRelease:', error))
-/** Attach listeners to Vite's current watcher and to each replacement; `attach` returns their removal. */
+export type Opener = (opened: AsyncDisposableStack) => Promise<void>
+export type TeardownStep = (step: string) => void
 export type Watch = (attach: (watcher: ViteDevServer['watcher']) => () => void) => () => void
 export async function loadExtensions(
   vite: ViteDevServer,
   host: PreparedHost,
   changed: () => void | Promise<void>,
-  runtime: Pick<ExtensionHost, 'harness' | 'system' | 'conversations' | 'access'>,
+  runtime: Pick<ExtensionHost, 'harness' | 'system' | 'conversations' | 'access' | 'viewers'>,
   watch: Watch,
   notice: (message: string) => void = () => {},
-  /** Bring the web bundle up to date with the settings just applied. */
   rebuildWeb: () => Promise<void> = async () => {},
 ) {
   const trace = host.callTrace
-  const log = eventLog(runtime.harness, trace.run, trace.keep)
+  const log = eventLog(
+    runtime.harness,
+    () => eventStatusReader(host.eventStorage()),
+    trace.run,
+    trace.keep,
+  )
   const roots = discoveryRoots(host.ultimateRoot, host.projectRoot, host.userHome)
   const directories = roots.map((root) => join(root.path, 'extensions'))
-  const provided = new Map<ExtensionHost, Map<string, unknown>>()
+  const stagedServicesByFacet = new Map<ExtensionHost, Map<string, unknown>>()
   const providers = new Map<string, { owner: ExtensionHost; value: unknown }>()
   const facetHosts = new Map<string, ExtensionHost>()
   const subscriptions = new Map<ExtensionHost, Set<() => void>>()
-  const facetOpeners = new Map<ExtensionHost, Set<() => Promise<void>>>()
-  const facetReleasers = new Map<ExtensionHost, Set<() => Promise<void>>>()
+  const facetOpeners = new Map<ExtensionHost, Set<Opener>>()
   const facetCleanups = new Map<ExtensionHost, Set<() => Promise<void>>>()
-  /** Each facet's distinct notice messages, and whether each is recorded as an event yet. */
-  const facetNotices = new Map<ExtensionHost, Map<string, boolean>>()
+  type FacetNotice = { recordedInEventLog: boolean; untilSecretSet?: string }
+  const facetNotices = new Map<ExtensionHost, Map<string, FacetNotice>>()
   const extensionOf = (facetHost: ExtensionHost) =>
     [...facetHosts].find(([, current]) => current === facetHost)?.[0]
   const apis = extensionApis(
@@ -150,13 +147,14 @@ export async function loadExtensions(
     if (!facetHost) return
     apis.dispose(facetHost)
     for (const [name, service] of providers) if (service.owner === facetHost) providers.delete(name)
-    provided.delete(facetHost)
+    stagedServicesByFacet.delete(facetHost)
     for (const stop of subscriptions.get(facetHost) ?? []) stop()
     subscriptions.delete(facetHost)
-    for (const callback of facetOpeners.get(facetHost) ?? []) openers.delete(callback)
+    for (const callback of facetOpeners.get(facetHost) ?? []) {
+      openers.delete(callback)
+      await endOpen(callback)
+    }
     facetOpeners.delete(facetHost)
-    for (const callback of facetReleasers.get(facetHost) ?? []) releasers.delete(callback)
-    facetReleasers.delete(facetHost)
     for (const cleanup of facetCleanups.get(facetHost) ?? []) {
       try {
         await cleanup()
@@ -167,46 +165,69 @@ export async function loadExtensions(
     facetCleanups.delete(facetHost)
     facetNotices.delete(facetHost)
   }
-  const scope = (name: string): ExtensionHost => {
+  const scope = (name: string) => {
     const stops = new Set<() => void>()
+    const stagedResources = new Map<string, unknown>()
+    const stagedOpeners = new Map<Opener, boolean>()
+    const stagedCleanups = new Set<() => Promise<void>>()
     let sharedResource = false
+    let published = false
+    const addOpener = (callback: Opener, shared: boolean) => {
+      if (!shared) facetOpeners.get(facetHost)!.add(callback)
+      openers.set(callback, name)
+    }
+    const registerOpener = (callback: Opener, shared = false) => {
+      if (!published) {
+        stagedOpeners.set(callback, shared)
+        return
+      }
+      addOpener(callback, shared)
+      if (open && facetHosts.get(name) === facetHost)
+        inProcess('the onOpen callback belongs to this extension host', runOpener(callback))
+    }
     const facetHost = {
       ...extensionHost,
       get chapter() {
         return extensionHost.chapter
       },
       implement: (api, value) => {
-        provided.get(facetHost)!.set(api.name, value)
+        stagedServicesByFacet.get(facetHost)!.set(api.name, value)
         if (facetHosts.get(name) === facetHost) providers.set(api.name, { owner: facetHost, value })
       },
       need: <S>(api: Api<string, S>): S =>
         apis.need(facetHost, name, api, facetHosts.get(name) !== facetHost),
       want: <S>(api: Api<string, S>): S | undefined => apis.want(facetHost, name, api),
-      notice: (message) => {
-        // Each distinct message once per facet load: a notice raised by a commit watcher cannot loop through its event.
-        // One raised while storage is closed is recorded when it opens.
+      notice: (message, options) => {
         const messages = facetNotices.get(facetHost)
-        // Pending facet work can finish after reload or shutdown; it must not revive a disposed facet's notices.
-        if (!messages) return
-        if (!messages.has(message)) {
-          messages.set(message, open)
+        const facetWasDisposed = !messages
+        if (facetWasDisposed) return
+        const firstNoticeOfMessageThisFacetLoad = !messages.has(message)
+        if (firstNoticeOfMessageThisFacetLoad) {
+          messages.set(message, { recordedInEventLog: open, ...options })
           if (open) log.notice(name, message)
         }
-        notice(message)
-        void Promise.resolve(changed()).catch((error: unknown) =>
-          console.error('Publishing extension changes failed:', error),
+        console.warn(`${name}: ${message}`)
+        inProcess(
+          'extension change notifications belong to this extension host',
+          Promise.resolve(changed()).catch((error: unknown) =>
+            console.error('Publishing extension changes failed:', error),
+          ),
         )
       },
-      resource: <T>(key: string, create: () => T) =>
-        extensionHost.resource(key, () => {
-          const previous = sharedResource
-          sharedResource = true
-          try {
-            return create()
-          } finally {
-            sharedResource = previous
-          }
-        }),
+      resource: <T>(key: string, create: () => T) => {
+        if (stagedResources.has(key)) return stagedResources.get(key) as T
+        if (resources.has(key)) return resources.get(key) as T
+        const previous = sharedResource
+        sharedResource = true
+        try {
+          const value = create()
+          const cache = published ? resources : stagedResources
+          cache.set(key, value)
+          return value
+        } finally {
+          sharedResource = previous
+        }
+      },
       access: {
         allow: (rule) => {
           const remove = runtime.access.allow(rule)
@@ -218,79 +239,190 @@ export async function loadExtensions(
           return stop
         },
       },
-      onOpen: (callback) => {
-        if (sharedResource) extensionHost.onOpen(callback)
-        else {
-          facetOpeners.get(facetHost)!.add(callback)
-          openers.add(callback)
-          // oxlint-disable-next-line typescript/no-floating-promises -- runOpener catches and reports opener failures.
-          if (open && [...facetHosts.values()].includes(facetHost)) void runOpener(callback)
-        }
+      viewers: {
+        identify: (viewerOf) => {
+          const remove = runtime.viewers.identify(viewerOf)
+          const stop = () => {
+            remove()
+            stops.delete(stop)
+          }
+          stops.add(stop)
+          return stop
+        },
       },
-      onRelease: (callback) => {
-        if (sharedResource) extensionHost.onRelease(callback)
-        else {
-          facetReleasers.get(facetHost)!.add(callback)
-          releasers.add(callback)
-        }
-      },
+      onOpen: (callback) => registerOpener(callback, sharedResource),
       onClose: (cleanup) => {
-        if (sharedResource) extensionHost.onClose(cleanup)
-        else facetCleanups.get(facetHost)!.add(cleanup)
+        if (sharedResource && published) cleanups.add(cleanup)
+        else {
+          if (sharedResource) stagedCleanups.add(cleanup)
+          facetCleanups.get(facetHost)!.add(cleanup)
+        }
       },
       onLoadError: (callback) => {
         loadErrorListeners.add(callback)
         stops.add(() => loadErrorListeners.delete(callback))
       },
+      onBeforeLoad: (callback) => {
+        beforeLoad.add(callback)
+        stops.add(() => beforeLoad.delete(callback))
+      },
       react: (reactorName, tokens, handler, options) => {
         const reactor = log.reactor(`${name}/${reactorName}`, tokens, handler, options)
-        facetHost.onOpen(reactor.start)
-        facetHost.onRelease(reactor.stop)
-        stops.add(reactor.stop)
+        registerOpener(async (opened) => {
+          opened.defer(reactor.stop)
+          await reactor.start()
+        })
       },
     } satisfies ExtensionHost
-    provided.set(facetHost, new Map())
+    stagedServicesByFacet.set(facetHost, new Map())
     subscriptions.set(facetHost, stops)
     facetOpeners.set(facetHost, new Set())
-    facetReleasers.set(facetHost, new Set())
     facetCleanups.set(facetHost, new Set())
     facetNotices.set(facetHost, new Map())
-    return facetHost
+    return {
+      facetHost,
+      publish: () => {
+        published = true
+        for (const [key, value] of stagedResources) resources.set(key, value)
+        for (const [callback, shared] of stagedOpeners) addOpener(callback, shared)
+        for (const cleanup of stagedCleanups) {
+          facetCleanups.get(facetHost)!.delete(cleanup)
+          cleanups.add(cleanup)
+        }
+        stagedResources.clear()
+        stagedOpeners.clear()
+        stagedCleanups.clear()
+      },
+    }
   }
   const actions = new Map<string, Record<string, ExtensionAction>>()
   const userActions = new Map<string, string[]>()
-  /** Read-only actions a surface polls: the trace counts their successful calls instead of writing them. */
   const pollActions = new Map<string, string[]>()
   const settingsReloads = new Set<string>()
   const records = new Map<string, ExtensionInfo>()
-  /** Each loaded extension's folder with symlinks resolved, where Vite keys its modules. */
   const targets = new Map<string, string>()
   const documents = new Map<string, ConversationDocToken<JsonObject>[]>()
   const findDoc = (kind: string) =>
     [
       EventFeed as never as ConversationDocToken<JsonObject>,
-      // A conversation's live round without its transcript, for watchers of many conversations (the sound of agents).
       LiveDoc as never as ConversationDocToken<JsonObject>,
       ...[...documents.values()].flat(),
     ].find((doc) => doc.definition.kind === kind)
-  const openers = new Set<() => Promise<void>>()
+  const openers = new Map<Opener, string>()
+  type OpenRun = { run: Promise<void>; opened: AsyncDisposableStack; ending?: Promise<void> }
+  const openRuns = new Map<Opener, OpenRun>()
+  const runOpener = (callback: Opener) => {
+    const startedThisOpen = openRuns.get(callback)
+    if (startedThisOpen && !startedThisOpen.ending) return startedThisOpen.run
+    const name = openers.get(callback)!
+    const opened = new AsyncDisposableStack()
+    const run = (async () => {
+      await startedThisOpen?.ending
+      try {
+        await callback(opened)
+      } catch (error) {
+        const message = String(error)
+        const record = records.get(name)
+        if (record?.server) record.server.error = message
+        notice(`Extension ${name} onOpen failed: ${message}`)
+        try {
+          await opened.disposeAsync()
+        } finally {
+          await changed()
+        }
+      }
+    })().catch((error: unknown) => notice(`Extension open cleanup failed: ${String(error)}`))
+    openRuns.set(callback, { run, opened })
+    return run
+  }
+  const endOpen = async (callback: Opener) => {
+    const current = openRuns.get(callback)
+    if (!current) return
+    current.ending ??= (async () => {
+      try {
+        await current.run
+        await current.opened.disposeAsync()
+      } catch (error) {
+        notice(`Extension open cleanup failed: ${String(error)}`)
+      } finally {
+        if (openRuns.get(callback) === current) openRuns.delete(callback)
+      }
+    })()
+    await current.ending
+  }
+  const endOpens = async (step: TeardownStep) => {
+    const ending = new Map(
+      [...openRuns.keys()].map((callback) => [callback, openers.get(callback) ?? 'a removed one']),
+    )
+    const report = () => step(`ending the open runs of ${[...new Set(ending.values())].join(', ')}`)
+    if (ending.size) report()
+    await Promise.all(
+      [...ending.keys()].map(async (callback) => {
+        await endOpen(callback)
+        ending.delete(callback)
+        if (ending.size) report()
+      }),
+    )
+  }
   const loadErrorListeners = new Set<(name: string, error: string) => void>()
-  const releasers = new Set<() => Promise<void>>()
+  const beforeLoad = new Set<() => Promise<void>>()
+  async function preparationError() {
+    let failed: string | undefined
+    for (const callback of beforeLoad)
+      try {
+        await callback()
+      } catch (error) {
+        failed ??= error instanceof Error ? error.message : String(error)
+      }
+    return failed
+  }
+  let lastReportedPreparationFailure: string | undefined
+  async function prepareLoadBestEffort() {
+    const failed = await preparationError()
+    if (failed && failed !== lastReportedPreparationFailure) notice(`Loading as it is: ${failed}`)
+    lastReportedPreparationFailure = failed
+    const modules = join(host.ultimateRoot, 'node_modules')
+    for (const environment of Object.values(vite.environments))
+      await environment.pluginContainer.watchChange(modules, { event: 'create' })
+  }
   let open = false
   const cleanups = new Set<() => Promise<void>>()
   const resources = new Map<string, unknown>()
+  function actionError(name: string, action: string) {
+    const record = records.get(name)
+    if (!record) return `Unknown extension: ${name} (cannot call ${name}/${action})`
+    if (!record.enabled) {
+      const missing = record.offForMissing?.length
+        ? ` (requires ${record.offForMissing.join(', ')})`
+        : ''
+      return `Extension ${name} is disabled${missing}: cannot call ${name}/${action}`
+    }
+    if (record.server?.error) {
+      const reason = record.server.error.slice(0, 300)
+      return `Extension ${name} failed to load: ${reason} (cannot call ${name}/${action})`
+    }
+    if (!record.facets.server)
+      return `Extension ${name} has no server facet (cannot call ${name}/${action})`
+    const available = Object.keys(actions.get(name) ?? {}).toSorted()
+    return available.length
+      ? `Unknown action ${name}/${action} (available: ${available.join(', ')})`
+      : `Unknown action ${name}/${action} (extension defines no actions)`
+  }
   async function invoke(
     name: string,
     action: string,
     args: JsonValue,
     signal: AbortSignal,
-    conversationId?: number,
+    conversationId?: ConversationId,
     caller = 'ui',
     device?: Device,
+    source: UiSource = { source: 'person' },
   ) {
+    if (caller === 'agent' && userActions.get(name)?.includes(action))
+      throw new Error(`${name}/${action} is a user-only action`)
     const table = actions.get(name)
     const fn = table && Object.hasOwn(table, action) ? table[action] : undefined
-    if (!fn) throw new Error(`Unknown extension action: ${name}/${action}`)
+    if (!fn) throw new Error(actionError(name, action))
     if (
       conversationId !== undefined &&
       (!Number.isSafeInteger(conversationId) || conversationId < 1)
@@ -298,19 +430,24 @@ export async function loadExtensions(
       throw new Error('Invalid conversationId')
     const call = { caller, callee: name, name: `${name}/${action}`, args, conversationId }
     const poll = pollActions.get(name)?.includes(action)
+    const by = caller === 'agent' ? { source: 'agent' as const } : { ...source, ...device }
     return trace.run({ kind: 'action', ...call, ...(poll ? { poll } : {}) }, () =>
       fn(args, {
         host: facetHosts.get(name)!,
         conversationId,
         ...(device ? { device } : {}),
+        ...(device && by.source === 'person' ? { writer: writerOf(device) } : {}),
+        by,
+        uiChanged: async (tx, change) => {
+          const data = uiChange(by, { ...change, conversation: conversationId })
+          if (data) await log.emit(tx, ChangedEvent, data)
+        },
         signal,
         exec: async (command, commandArgs, options) => {
           const agent =
             conversationId === undefined
               ? undefined
-              : await runtime
-                  .harness()
-                  .snapshot(AgentDoc, conversationId as ConversationId, BACKGROUND_CONTEXT)
+              : await runtime.harness().snapshot(AgentDoc, conversationId, BACKGROUND_CONTEXT)
           return actionExec(options?.cwd ?? agent?.cwd ?? host.projectRoot, signal)(
             command,
             commandArgs,
@@ -320,12 +457,9 @@ export async function loadExtensions(
       }),
     )
   }
-  const extensionHost: ExtensionHost = {
-    invoke: async (name, action, args, signal, conversationId) => {
-      if (userActions.get(name)?.includes(action))
-        throw new Error(`${name}/${action} is a user-only action`)
-      return invoke(name, action, args, signal, conversationId, 'agent')
-    },
+  const extensionHost: Omit<ExtensionHost, 'onOpen' | 'onClose' | 'resource'> = {
+    invoke: (name, action, args, signal, conversationId) =>
+      invoke(name, action, args, signal, conversationId, 'agent'),
     emit: log.emit,
     react: () => {
       throw new Error('Reactors require a facet scope')
@@ -343,21 +477,11 @@ export async function loadExtensions(
     catalogue: () => apis.catalogue(),
     trace: trace.reader,
     access: runtime.access,
+    viewers: runtime.viewers,
     notice,
-    resource: <T>(key: string, create: () => T) => {
-      if (!resources.has(key)) resources.set(key, create())
-      return resources.get(key) as T
-    },
-    onOpen: (callback) => {
-      openers.add(callback)
-      // oxlint-disable-next-line typescript/no-floating-promises -- runOpener catches and reports opener failures.
-      if (open) void runOpener(callback)
-    },
-    onRelease: (callback) => {
-      releasers.add(callback)
-    },
-    onClose: (cleanup) => cleanups.add(cleanup),
     onLoadError: (callback) => loadErrorListeners.add(callback),
+    onBeforeLoad: (callback) => beforeLoad.add(callback),
+    coreChanged: () => host.builds.coreChanged(),
     ultimateRoot: host.ultimateRoot,
     projectRoot: host.projectRoot,
     userHome: host.userHome,
@@ -365,12 +489,13 @@ export async function loadExtensions(
     modelRuntime: host.modelRuntime,
     settings: host.settings,
     build: host.build,
+    images: host.images,
     uiState: (caller) => host.uiState(caller),
     scanSubmissions: (query, limit, cursor, caller) =>
       host.scanSubmissions(query, limit, cursor, caller),
     models: () => host.models(),
     skills: (cwd) => host.skills(cwd),
-    restart: (approved) => host.restart(approved),
+    restart: async (approved) => (await preparationError()) ?? host.restart(approved),
     get chapter() {
       return host.chapter
     },
@@ -397,29 +522,26 @@ export async function loadExtensions(
           enabled: records.get(entry.name)?.path === entry.path && records.get(entry.name)!.enabled,
           layer: available.settings.layers.get(entry.name) ?? 'folder',
           actions: [],
+          events: [],
           facets: {
             server: entry.files.includes('server.ts'),
-            web: entry.files.includes('web.tsx'),
+            web: webFacet(entry.files) !== undefined,
           },
           ...(existsSync(join(host.ultimateRoot, 'extensions', entry.name))
             ? { replaces: 'builtin' as const }
             : {}),
         }))
     },
-    setProjectDecision: async (local) => {
-      new ProjectTrustStore(join(host.userHome, '.ultimate')).set(
-        decisionRoot(host.projectRoot),
-        local,
-      )
-      await extensionHost.reloadExtensions()
-    },
-    reloadExtensions: async () => {
-      const work = chain.then(() => reloadSettings())
-      // The caller gets the failure; the chain recovers so later reloads still run.
-      chain = work.catch(() => changed())
-      await work
-      await rebuildWeb()
-    },
+    setProjectDecision: (local) =>
+      reloadSettingsNow(() => {
+        if (heldForNewCore())
+          throw new Error('The core changed on disk: decide on project trust after the restart')
+        new ProjectTrustStore(join(host.userHome, '.ultimate')).set(
+          decisionRoot(host.projectRoot),
+          local,
+        )
+      }),
+    reloadExtensions: () => reloadSettingsNow(() => {}),
     doc: findDoc,
     metadata: Metadata,
   }
@@ -432,14 +554,45 @@ export async function loadExtensions(
       ),
     )
   let chain = Promise.resolve()
-  /** Runs `work` after earlier reloads; a failure becomes a notice and still publishes what is loaded. */
-  function enqueue(work: () => Promise<void>) {
-    chain = chain.then(work).catch((error: unknown) => {
-      notice(`Extension reload failed: ${String(error)}`)
-      return changed()
-    })
+  async function reloadSettingsNow(beforeReload: () => void) {
+    const work = chain
+      .then(() => (closed ? undefined : prepareLoadBestEffort()))
+      .then(() => {
+        if (closed) return undefined
+        beforeReload()
+        return heldForNewCore() ? undefined : reloadSettings()
+      })
+    const recoveredQueueForLaterReloads = work.catch(() => changed())
+    chain = recoveredQueueForLaterReloads
+    await work
+    if (heldForNewCore())
+      throw new Error('Saved; it takes effect after the restart to the new core')
+    await rebuildWeb()
   }
-  /** Drops `name`'s server facet: its host, tools, documents and actions. */
+  let heldNoticeShown = false
+  let fullReloadOwed = false
+  function heldForNewCore() {
+    if (!host.builds.coreChanged()) return false
+    if (!heldNoticeShown)
+      notice('The core changed on disk: extension reloads wait for the restart to the new core')
+    heldNoticeShown = true
+    fullReloadOwed = true
+    return true
+  }
+  function enqueue(work: () => Promise<void>) {
+    chain = chain
+      .then(() => (closed ? undefined : prepareLoadBestEffort()))
+      .then(() => {
+        if (closed || heldForNewCore()) return undefined
+        if (!fullReloadOwed) return work()
+        fullReloadOwed = false
+        return reload().then(rebuildWeb)
+      })
+      .catch((error: unknown) => {
+        notice(`Extension reload failed: ${String(error)}`)
+        return changed()
+      })
+  }
   async function unload(name: string) {
     await dispose(facetHosts.get(name))
     facetHosts.delete(name)
@@ -448,6 +601,7 @@ export async function loadExtensions(
     actions.delete(name)
     userActions.delete(name)
     pollActions.delete(name)
+    trace.seal(name, false)
     settingsReloads.delete(name)
   }
   let closed = false
@@ -457,6 +611,7 @@ export async function loadExtensions(
   ]
   let previousSettings: string | undefined
   let diagnostics: string[] = []
+  const discoveryFailed = new Set<string>()
   async function discover() {
     const active = await discoverExtensions(host.ultimateRoot, host.projectRoot, host.userHome)
     const available = await discoverExtensions(
@@ -470,7 +625,7 @@ export async function loadExtensions(
       ...active,
       ...available
         .filter((entry) => !active.some((current) => current.name === entry.name))
-        .map((entry) => ({ ...entry, enabled: false })),
+        .map((entry) => ({ ...entry, enabled: false, missing: [] })),
     ].toSorted(compareExtensions)
     return Object.assign(winners, { settings: active.settings })
   }
@@ -480,6 +635,19 @@ export async function loadExtensions(
     winners?: Awaited<ReturnType<typeof discover>>,
   ) {
     winners ??= await discover()
+    for (const winner of winners) {
+      const previous = records.get(winner.name)
+      if (
+        selected &&
+        (!previous ||
+          previous.enabled !== winner.enabled ||
+          (previous.offForMissing ?? []).join() !== winner.missing.join() ||
+          (discoveryFailed.has(winner.name) && !winner.error))
+      ) {
+        selected.add(winner.name)
+        servers?.add(winner.name)
+      }
+    }
     const folders = winners.map((winner) => winner.name)
     const settings = winners.settings
     diagnostics = [
@@ -491,6 +659,12 @@ export async function loadExtensions(
       ...winners
         .filter((winner) => winner.core && settings.overrides.get(winner.name) === false)
         .map((winner) => `${winner.name} is core and stays enabled; extensions.disable ignores it`),
+      ...winners
+        .filter((winner) => winner.missing.length)
+        .map(
+          (winner) =>
+            `${winner.name} stays off: it requires ${winner.missing.join(' and ')}, which ${winner.missing.length === 1 ? 'is' : 'are'} off`,
+        ),
     ]
     const signature = JSON.stringify([settings.contents, folders, diagnostics])
     if (signature !== previousSettings) {
@@ -505,8 +679,11 @@ export async function loadExtensions(
       enabled,
       files,
       core,
+      requires,
+      missing,
       error: discoveryError,
     } of winners) {
+      if (closed) return
       const previous = records.get(name)
       host.extensionSources.set(name, source)
       const layer = settings.layers.get(name) ?? (source === 'builtin' ? 'default' : 'folder')
@@ -523,16 +700,23 @@ export async function loadExtensions(
         source,
         enabled,
         ...(core ? { core } : {}),
+        ...(requires ? { requires } : {}),
+        ...(missing.length ? { offForMissing: missing } : {}),
         layer,
         actions: Object.keys(actions.get(name) ?? {}),
+        events: (await contractOutline({ name, path, enabled })).events,
         readme,
-        facets: { server: files.includes('server.ts'), web: files.includes('web.tsx') },
+        facets: { server: files.includes('server.ts'), web: webFacet(files) !== undefined },
         ...(previous?.server ? { server: previous.server } : {}),
       }
+      if (enabled && record.facets.server && (!servers || servers.has(name)) && heldForNewCore()) {
+        records.set(name, record)
+        continue
+      }
+      let replaced = false
       if (enabled && record.facets.server && (!servers || servers.has(name))) {
-        const facetHost = scope(name)
+        const { facetHost, publish } = scope(name)
         try {
-          // Vite keeps a URL bound to the file it first resolved to, so a repointed link loads by its target.
           const module = await vite.ssrLoadModule(join(target, 'server.ts'))
           const extension: Extension =
             typeof module.default === 'function' ? await module.default(facetHost) : module.default
@@ -552,6 +736,8 @@ export async function loadExtensions(
             )
           )
             throw new Error('userActions must contain registered action names')
+          if (module.traceSealed !== undefined && module.traceSealed !== true)
+            throw new Error('traceSealed must be true when exported')
           const exportedPollActions: unknown = module.pollActions ?? []
           if (
             !Array.isArray(exportedPollActions) ||
@@ -560,15 +746,12 @@ export async function loadExtensions(
             )
           )
             throw new Error('pollActions must contain registered action names')
-          // A function derives them from the facet's config; it runs again on each reload.
           const secrets = validateSecrets(
             typeof module.secrets === 'function'
               ? await module.secrets(facetHost)
               : (module.secrets ?? []),
           )
-          // Pi lets the last extension win a tool name silently. A later source layer overriding a tool on purpose is
-          // fine (a project's bash over coding-tools); within one layer, the extension holding the name keeps it.
-          const taken = host.registry
+          const sameLayerToolConflicts = host.registry
             .snapshot()
             .tools()
             .filter(
@@ -578,22 +761,26 @@ export async function loadExtensions(
                 extension.tools?.some((tool) => tool.name === entry.tool.name),
             )
             .map((entry) => `${entry.tool.name} is already provided by ${entry.extension.name}`)
-          if (taken.length) throw new Error(taken.join('; '))
-          host.registry.install(trace.tools(extension))
+          if (sameLayerToolConflicts.length) throw new Error(sameLayerToolConflicts.join('; '))
+          if (heldForNewCore()) {
+            await dispose(facetHost)
+            records.set(name, record)
+            continue
+          }
           const previousHost = facetHosts.get(name)
+          host.registry.install(trace.tools(extension))
           facetHosts.set(name, facetHost)
-          for (const [key, value] of provided.get(facetHost)!)
+          for (const [key, value] of stagedServicesByFacet.get(facetHost)!)
             providers.set(key, { owner: facetHost, value })
-          await dispose(previousHost)
-          if (open) await Promise.all([...facetOpeners.get(facetHost)!].map(runOpener))
           actions.set(name, exportedActions)
           userActions.set(name, exportedUserActions)
           pollActions.set(name, exportedPollActions)
+          trace.seal(name, module.traceSealed === true)
+          documents.set(name, docs)
           if (module.reloadOnSettings === true) settingsReloads.add(name)
           else settingsReloads.delete(name)
           record.actions = Object.keys(exportedActions)
           installed.set(name, module.order ?? 0)
-          documents.set(name, docs)
           record.server = {
             loadedAt: new Date().toISOString(),
             tools:
@@ -606,6 +793,9 @@ export async function loadExtensions(
             docs: docs.map((doc) => doc.definition.kind),
             secrets,
           }
+          await dispose(previousHost)
+          publish()
+          replaced = true
         } catch (error) {
           await dispose(facetHost)
           record.server = {
@@ -619,12 +809,20 @@ export async function loadExtensions(
         record.actions = []
         delete record.server
       }
-      if (enabled && discoveryError)
+      if (enabled && discoveryError) {
         record.server = { tools: [], sections: [], hooks: 0, docs: [], error: discoveryError }
+        discoveryFailed.add(name)
+      } else discoveryFailed.delete(name)
       if (enabled && !record.server?.error) host.builds.extension(name, path)
       if (!enabled) host.builds.remove(name)
       records.set(name, record)
       targets.set(name, target)
+      if (open && replaced)
+        await Promise.all(
+          [...openers].flatMap(([callback, owner]) =>
+            owner === name ? [runOpener(callback)] : [],
+          ),
+        )
     }
     for (const name of records.keys()) {
       if (!folders.includes(name)) {
@@ -663,9 +861,7 @@ export async function loadExtensions(
     )
   }
   await reload()
-  // A restarted Vite starts with an empty module graph, so the next change reloads every extension.
-  let graphLost = false
-  // Vite owns the transitive local module graph; query-string imports do not.
+  let reloadAllAfterGraphReplacement = false
   const onChange = (file: string) => {
     if (
       closed ||
@@ -675,23 +871,28 @@ export async function loadExtensions(
       file.includes('/node_modules/')
     )
       return
+    if (fullReloadOwed && corePath(relative(host.ultimateRoot, file))) {
+      enqueue(async () => {})
+      return
+    }
     if (settingsFiles.includes(resolve(file))) {
       enqueue(reloadSettings)
       return
     }
     const directory = directories.find((root) => file.startsWith(root + '/'))
     if (!directory && !/\.[cm]?[jt]s$/.test(file)) return
-    if (graphLost) {
-      graphLost = false
+    if (directory && inExtensionTests(file.slice(directory.length + 1))) return
+    if (reloadAllAfterGraphReplacement) {
+      reloadAllAfterGraphReplacement = false
       enqueue(() => reload())
       return
     }
     enqueue(async () => {
       try {
         const selected = new Set<string>()
-        // Vite keys its graph by real path, while the watcher reports a symlinked extension's files through the
-        // link. A file removed since the event has no real path; its link path then misses the graph, as before.
-        const modules = vite.moduleGraph.getModulesByFile(await realpath(file).catch(() => file))
+        const modulesByRealPathOrRemovedLink = vite.moduleGraph.getModulesByFile(
+          await realpath(file).catch(() => file),
+        )
         const visited = new Set<import('vite-plus').ModuleNode>()
         const visit = (module: import('vite-plus').ModuleNode) => {
           if (visited.has(module)) return
@@ -700,7 +901,7 @@ export async function loadExtensions(
             if (module.file === join(targets.get(name)!, 'server.ts')) selected.add(name)
           for (const importer of module.importers) visit(importer)
         }
-        for (const module of modules ?? []) visit(module)
+        for (const module of modulesByRealPathOrRemovedLink ?? []) visit(module)
         for (const module of visited) vite.moduleGraph.invalidateModule(module)
         const name = directory ? file.slice(directory.length + 1).split('/')[0] : undefined
         const servers = new Set(selected)
@@ -719,8 +920,9 @@ export async function loadExtensions(
   const onStructure = (file: string) => {
     const directory = directories.find((root) => file.startsWith(root + '/'))
     if (!directory) return onChange(file)
-    if (graphLost) {
-      graphLost = false
+    if (inExtensionTests(file.slice(directory.length + 1))) return
+    if (reloadAllAfterGraphReplacement) {
+      reloadAllAfterGraphReplacement = false
       enqueue(() => reload())
       return
     }
@@ -728,9 +930,22 @@ export async function loadExtensions(
     enqueue(() => reload(new Set([name]), new Set([name])))
   }
   const structure = ['add', 'unlink', 'addDir', 'unlinkDir'] as const
+  const watchRemovals = (directory: string) => {
+    try {
+      const watcher = watchDirectory(directory, (_event, name) => {
+        if (closed || !name || records.get(name)?.path !== join(directory, name)) return
+        if (lstatSync(join(directory, name), { throwIfNoEntry: false })) return
+        enqueue(() => reload(new Set([name])))
+      })
+      return closeOnWatchError(watcher, directory)
+    } catch (error) {
+      if (!isMissing(error)) throw error
+      return undefined
+    }
+  }
   let attached = false
   const unwatch = watch((watcher) => {
-    graphLost = attached
+    reloadAllAfterGraphReplacement = attached
     attached = true
     const watchedRoots = [
       ...directories,
@@ -738,60 +953,92 @@ export async function loadExtensions(
       ...roots.slice(1).map((root) => join(root.path, 'skills')),
     ]
     watcher.add(watchedRoots)
+    const entries = new Map(directories.map((directory) => [directory, watchRemovals(directory)]))
     const stopRoots = watchRoots(watchedRoots, (root) => {
       watcher.add(root)
+      if (entries.has(root)) {
+        entries.get(root)?.close()
+        entries.set(root, watchRemovals(root))
+      }
       enqueue(() => (settingsFiles.includes(root) ? reloadSettings() : reload()))
     })
     watcher.on('change', onChange)
     for (const event of structure) watcher.on(event, onStructure)
     return () => {
       stopRoots()
+      for (const entry of entries.values()) entry?.close()
       watcher.off('change', onChange)
       for (const event of structure) watcher.off(event, onStructure)
     }
   })
+  function stopWatching() {
+    if (closed) return
+    closed = true
+    unwatch()
+  }
   return {
     info: Object.assign(info, {
-      diagnostics: () => [
-        ...new Set([
-          ...diagnostics,
-          ...[...facetNotices.values()].flatMap((messages) => [...messages.keys()]),
-          ...apis.missing(),
-          ...projectDiagnostics(host.projectRoot, host.userHome),
-        ]),
-      ],
+      diagnostics: async () => {
+        const storedSecrets = new Set(
+          (await secretMetadata(host.userHome).catch(meansNone))?.map((secret) => secret.name),
+        )
+        return [
+          ...new Set([
+            ...diagnostics,
+            ...[...facetNotices.values()].flatMap((messages) =>
+              [...messages]
+                .filter(
+                  ([, { untilSecretSet }]) => !untilSecretSet || !storedSecrets.has(untilSecretSet),
+                )
+                .map(([message]) => message),
+            ),
+            ...apis.missing(),
+            ...projectDiagnostics(host.projectRoot, host.userHome),
+          ]),
+        ]
+      },
     }),
     action(name: string, action: string) {
       const table = actions.get(name)
       return table && Object.hasOwn(table, action) ? table[action] : undefined
     },
+    actionError,
     invoke,
     doc: findDoc,
     catalogue: () => apis.catalogue(),
     trace: trace.reader,
-    /** The harness is open: run the `onOpen` callbacks. */
+    restartRefusal: preparationError,
+    prepareLoadBestEffort,
+    heldForNewCore,
     async opened() {
       trace.open()
       open = true
       for (const [name, facetHost] of facetHosts)
         for (const [message, recorded] of facetNotices.get(facetHost) ?? [])
-          if (!recorded) {
+          if (!recorded.recordedInEventLog) {
             log.notice(name, message)
-            facetNotices.get(facetHost)!.set(message, true)
+            recorded.recordedInEventLog = true
           }
-      await Promise.all([...openers].map(runOpener))
+      await Promise.all([...openers.keys()].map(runOpener))
     },
-    /** The harness is about to close: run the `onRelease` callbacks. */
-    async released() {
+    async released(step: TeardownStep = () => {}) {
       open = false
-      await Promise.all([...releasers].map(runReleaser))
+      step('waiting for extension reloads')
+      await chain
+      await endOpens(step)
       trace.close()
     },
-    async close() {
-      closed = true
-      unwatch()
+    stopWatching,
+    async close(step: TeardownStep = () => {}) {
+      stopWatching()
+      step('waiting for extension reloads')
       await chain
-      for (const facetHost of subscriptions.keys()) await dispose(facetHost)
+      for (const facetHost of subscriptions.keys()) {
+        step(`disposing ${extensionOf(facetHost) ?? 'a replaced extension'}`)
+        await dispose(facetHost)
+      }
+      await endOpens(step)
+      step('cleaning up process resources')
       const results = await Promise.allSettled([...cleanups].map(async (cleanup) => cleanup()))
       for (const result of results)
         if (result.status === 'rejected')

@@ -1,4 +1,4 @@
-# Cloud
+Backs up your projects, encrypted, to a cloud server you run yourself (needs setup and two keys).
 
 Encrypted project backups in the user's cloud, inert until configured. A project runs on whichever machine the user
 starts it on; the cloud holds its backups and a register of which machine backed up what, and `pnpm restore` installs
@@ -11,7 +11,7 @@ Configure once in **user** settings (`~/.ultimate/settings.json`), or with ⌘K 
 ```
 
 Add `ULTIMATE_CLOUD_TOKEN` (the Worker's bearer token) and `ULTIMATE_CLOUD_SNAPSHOT_KEY` (encrypts backups; the same
-value on every machine) in the Secrets panel. `machine` defaults to the OS hostname. Project settings are never read: a
+value on every machine) in the Secrets panel. `machine` defaults to the macOS LocalHostName, else the OS hostname. Project settings are never read: a
 repository cannot redirect the user's history to another server. Environment overrides take precedence, for
 process-scoped experiments: `ULTIMATE_CLOUD_URL`, `ULTIMATE_CLOUD_TOKEN`, `ULTIMATE_CLOUD_SNAPSHOT_KEY` and
 `ULTIMATE_CLOUD_MACHINE`. Preview instances stay silent unless `ULTIMATE_CLOUD_URL` is set explicitly;
@@ -33,7 +33,7 @@ must never replace the owner's backups, so on the satellite set, in user setting
 
 Its backups then refuse before uploading anything, forced or not, for agents, Dream and the status line alike; the
 status line shows `satellite · no backups` with no backup buttons. The satellite still reads the register, so it
-reaches the owner (answers to its `tell`s included).
+reaches the owner (its `tell`s included).
 
 A satellite never commits a backup, so the register holds no tailnet address for it. Machines that reach it name its
 address in the general `remotes` user setting ([Discovery and settings](../../docs/settings.md)), which is asked
@@ -46,7 +46,7 @@ the new chapter's first backup after it; missing, off, local-only or satellite c
 
 ## Cloud backups
 
-The Worker lives in the private repository `HazAT/ultimate-fleet` and is deployed from there. Every `/sync/*` route
+The Worker lives in its own repository and is deployed from there. Every `/sync/*` route
 needs `Authorization: Bearer <ULTIMATE_CLOUD_TOKEN>`; `<p>` is the SHA-256 hex of the project key:
 
 - `PUT|GET /sync/snapshots/<p>/<id>/<name>`: the encrypted objects of one backup (`snapshot.ts`).

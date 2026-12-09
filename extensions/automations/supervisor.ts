@@ -1,12 +1,20 @@
+import type {
+  ConversationId,
+  Agent,
+  Cursor,
+  InputSubmissionDraft,
+  Tx,
+} from '@earendil-works/pi-durable'
 import { constants } from 'node:fs'
 import type { Dirent } from 'node:fs'
-import { access, appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { access, appendFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import { defineTask, InboxDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
-import type { Agent, ConversationId, Cursor, Tx } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { discoverAgents } from '../../lib/agents.ts'
+import { agentDefinitions } from '../../lib/agents.ts'
+import { chapterScriptsRoot } from '../../lib/chapters.ts'
+import { isMissing, settled } from '../../lib/errors.shared.ts'
 import type { AgentDefinition } from '../../lib/agents.ts'
 import {
   closeOutput,
@@ -18,8 +26,11 @@ import {
 import type { Group, GroupProcess } from '../../lib/process-group.ts'
 import { readSecret, validateName } from '../../lib/secrets.ts'
 import { Standing, SubagentsApi } from '../subagents/api.ts'
+import { ConversationsApi } from '../conversations/api.ts'
 import { MessagesApi } from '../messages/api.ts'
+import { Branches, WorkspacesApi } from '../workspaces/api.ts'
 import { Done, Escalated, Exited, Started } from './refs.ts'
+import { describeSchedule } from './schedule.ts'
 import type { Automations as Ledger } from './server.ts'
 import {
   doneText,
@@ -27,11 +38,20 @@ import {
   fireText,
   isId,
   isSlug,
+  RUN_PROFILE,
   STANDING,
+  THINKING,
   trimLog,
   WatcherLabel,
-} from './types.ts'
-import type { Manifest, Automation, AutomationListItem, Effect, Subscriber } from './types.ts'
+} from './types.shared.ts'
+import type {
+  Manifest,
+  Automation,
+  AutomationListItem,
+  Effect,
+  RunProfile,
+  Subscriber,
+} from './types.shared.ts'
 
 const owner = {
   ownership: { kind: 'conversation' as const },
@@ -54,18 +74,31 @@ function validId(value: unknown): string {
   return id
 }
 const MANIFEST = 'automation.json'
-/** An hour of running before an exit means the script worked: its failure count starts again. */
-const HEALTHY_MS = 3600_000
+const FAILURE_RESET_AFTER_RUNNING_MS = 3600_000
+const MAX_UNTERMINATED_OUTPUT_BYTES = 256 * 1024
 const exists = (path: string) =>
   access(path).then(
     () => true,
     () => false,
   )
-/** A project automation's committed manifest, or undefined when the file is missing or malformed. */
+const filled = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
+const profileOf = (from: RunProfile): RunProfile =>
+  Object.fromEntries(RUN_PROFILE.flatMap((key) => (from[key] ? [[key, from[key]]] : [])))
+const hasProfile = (m: Manifest) => Object.keys(profileOf(m)).length > 0
+const profileFor = (sub: Automation, m: Manifest) =>
+  hasProfile(m) || sub.script!.profileFromManifest ? profileOf(m) : profileOf(sub)
 function manifest(value: unknown): Manifest | undefined {
   if (!value || typeof value !== 'object') return undefined
-  const { name, ask, once, secrets, to } = value as Record<string, unknown>
+  const { name, ask, once, secrets, to, prompt, agent, model, thinking } = value as Record<
+    string,
+    unknown
+  >
   if (typeof ask !== 'string' || !ask.trim()) return undefined
+  if ([prompt, agent].some((field) => field !== undefined && !filled(field))) return undefined
+  const { provider, modelId } = (model ?? {}) as Record<string, unknown>
+  if (model !== undefined && !(filled(provider) && filled(modelId))) return undefined
+  if (thinking !== undefined && !THINKING.includes(thinking as (typeof THINKING)[number]))
+    return undefined
   if (name !== undefined && (typeof name !== 'string' || !name.trim())) return undefined
   if (once !== undefined && typeof once !== 'boolean') return undefined
   if (to !== undefined && (typeof to !== 'string' || !STANDING.test(to))) return undefined
@@ -74,49 +107,53 @@ function manifest(value: unknown): Manifest | undefined {
     (!Array.isArray(secrets) || secrets.some((s) => typeof s !== 'string'))
   )
     return undefined
+  const wakes = to ?? (prompt === undefined ? '@ultimate' : undefined)
   return {
     name: name?.trim() ?? ask.trim().slice(0, 80),
     ask: ask.trim(),
     once: once ?? true,
     ...(secrets?.length ? { secrets: secrets as string[] } : {}),
-    // A committed script wakes someone on every machine: a standing agent, @ultimate unless it names another.
-    to: to ?? '@ultimate',
+    ...(wakes ? { to: wakes } : {}),
+    ...profileOf({
+      prompt: (prompt as string | undefined)?.trim(),
+      agent: (agent as string | undefined)?.trim(),
+      ...(model ? { model: { provider: provider as string, modelId: modelId as string } } : {}),
+      thinking: thinking as RunProfile['thinking'],
+    }),
   }
 }
-/** The manifest as committed: `to` only when it is not the default. */
 const committedManifest = ({ to, ...rest }: Manifest) => ({
   ...rest,
-  ...(to === '@ultimate' ? {} : { to }),
+  ...(to === undefined || (to === '@ultimate' && !rest.prompt) ? {} : { to }),
 })
 type Delivery = {
   sub: Automation
   event: number | string
-  kind: 'writing' | 'fired' | 'failed' | 'escalated'
+  kind: 'writing' | 'fired' | 'finished' | 'failed' | 'escalated'
   text: string
   targets: Subscriber[]
+  reset?: Reset
 }
-/** What an action validated before its transaction: the agent to create, a project slug, a subscriber. */
+type Reset = { previousPid?: number; stopWatcher: boolean }
+type AskBeforeConcurrentDiscovery = string
+type KeyedCreateRetry = boolean
 export type Prepared = {
   profile?: AgentDefinition
   parent?: Agent
   slug?: string
-  target?: number
+  target?: ConversationId
   subscriber?: Subscriber
-  /** A create's explicit subscribers, validated. */
   subscribers?: Subscriber[]
-  /** A project create's manifest: the record it takes must be the one discovery made from it. */
   manifest?: Manifest
-  /** A project update's ask before it rewrote the manifest, which a concurrent discovery may already apply. */
-  previousAsk?: string
-  /** A create whose key had already made an automation: nothing was prepared for a new one. */
-  keyed?: boolean
+  previousAsk?: AskBeforeConcurrentDiscovery
+  previousOnce?: boolean
+  keyed?: KeyedCreateRetry
 }
 type Run = {
   child: GroupProcess
   group: Group
   active: boolean
   afterFire: boolean
-  /** The text of a `DONE` line; an exit 0 after it stops the automation cleanly. */
   done?: string
   queue: Promise<void>
   cleanup?: Promise<void>
@@ -125,31 +162,36 @@ type Run = {
   stopped?: 'pause' | 'restart' | 'shutdown'
 }
 
+export async function concludeWatcher(
+  host: ExtensionHost,
+  tx: Tx,
+  watcher: ConversationId,
+  by: ConversationId | 'user',
+) {
+  const conversations = host.need(ConversationsApi)
+  if (!(await conversations.concludedIn(tx)).has(watcher))
+    await conversations.concludeIn(tx, [watcher], by)
+}
+
 export function supervisor(
   host: ExtensionHost,
   Automations: typeof Ledger,
   fireAutomation: (tx: Tx, a: Automation, firedAt: number, text?: string) => Promise<unknown>,
 ) {
-  // Only process state is reload-stable: running children and in-flight work. The functions below are rebuilt on each
-  // install, so they always use the current ledger token and fire callback.
-  // A new key: a process still holding the old `automations.supervisor` object (the whole supervisor) gets fresh
-  // state on the first reload; the old facet's close stops its scripts and this one's open relaunches them.
-  const shared = host.resource('automations.supervisor.state', () => ({
+  const reloadStableProcessState = host.resource('automations.supervisor.state', () => ({
     runs: new Map<string, Run>(),
     launches: new Set<Promise<void>>(),
     effects: new Map<string, Promise<void>>(),
     closing: false,
   }))
-  const { runs, launches, effects } = shared
-  // home is the stable project state directory (~/.ultimate/projects/<name>-<hash>), not a worktree cwd.
-  const folder = (id: string) =>
-    join(host.userHome, '.ultimate/automations', basename(host.home), id)
-  // A project automation's `run` and manifest are committed in the host checkout; its runtime stays in folder().
+  const { runs, launches, effects } = reloadStableProcessState
+  const chapterIsolatedRuntimeRoot = () =>
+    chapterScriptsRoot(host.userHome, host.home, host.chapter.name)
+  const folder = (id: string) => join(chapterIsolatedRuntimeRoot(), id)
   const projectDir = (id: string) => join(host.projectRoot, '.ultimate/automations', id)
   const runPath = (sub: Pick<Automation, 'id' | 'scope'>) =>
     join(sub.scope === 'project' ? projectDir(sub.id) : folder(sub.id), 'run')
   const trusted = async () => (await host.projectSetup()).decision === true
-  /** Manifests under `<project>/.ultimate/automations/<slug>/`, only in a project chosen as local. */
   async function manifests() {
     const found = new Map<string, Manifest>()
     if (!(await trusted())) return found
@@ -159,7 +201,7 @@ export function supervisor(
         withFileTypes: true,
       })
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return found
+      if (isMissing(error)) return found
       throw error
     }
     for (const entry of entries) {
@@ -168,7 +210,7 @@ export function supervisor(
       try {
         text = await readFile(join(projectDir(entry.name), MANIFEST), 'utf8')
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        if (isMissing(error)) continue
         throw error
       }
       let parsed: Manifest | undefined
@@ -176,7 +218,6 @@ export function supervisor(
         parsed = manifest(JSON.parse(text))
         parsed?.secrets?.forEach(validateName)
       } catch {
-        // Malformed JSON or a bad secret name is reported below like any other invalid manifest.
         parsed = undefined
       }
       if (parsed) found.set(entry.name, parsed)
@@ -184,13 +225,6 @@ export function supervisor(
     }
     return found
   }
-  /**
-   * Bring project records in line with the committed manifests: a new folder becomes a stopped automation that
-   * never starts by itself, a changed manifest updates its fields, and a removed folder (or an untrusted project)
-   * stops and forgets its record. The only place project records are made: a create publishes its manifest and
-   * discovers it. A new record wakes the manifest's `to`; a changed `to` replaces the old one among the subscribers.
-   * Commits only when something changed.
-   */
   async function discover() {
     const found = await manifests()
     const gone = (s: Automation) => s.scope === 'project' && !found.has(s.id)
@@ -201,6 +235,8 @@ export function supervisor(
         sub.script!.once,
         sub.script!.secrets,
         sub.script!.to,
+        profileOf(sub),
+        !!sub.script!.profileFromManifest,
       ])
     const differs = (subs: Record<string, Automation>) =>
       [...found].some(([id, m]) => {
@@ -208,14 +244,23 @@ export function supervisor(
         return (
           !sub ||
           (sub.scope === 'project' &&
-            fields(sub) !== JSON.stringify([m.name, m.ask, m.once, m.secrets, m.to]))
+            fields(sub) !==
+              JSON.stringify([
+                m.name,
+                m.ask,
+                m.once,
+                m.secrets,
+                m.to,
+                profileFor(sub, m),
+                hasProfile(m) || !!sub.script!.profileFromManifest,
+              ]))
         )
       }) || Object.values(subs).some(gone)
     const current =
       (await host.harness().snapshot(Automations, BACKGROUND_CONTEXT))?.automations ?? {}
     if (!differs(current)) return
-    // A new automation gets its idle agent conversation now, so every record has one.
-    const prepared = [...found.keys()].some((id) => !current[id]) ? await agentFor() : undefined
+    const needsIdleAgentConversation = [...found.keys()].some((id) => !current[id])
+    const prepared = needsIdleAgentConversation ? await agentFor() : undefined
     const trust = await trusted()
     const removed = await host.harness().commit(async (tx) => {
       const state = await tx.doc(Automations)
@@ -233,11 +278,13 @@ export function supervisor(
               ask: m.ask,
               once: m.once,
               ...(m.secrets ? { secrets: m.secrets } : {}),
-              to: m.to,
-              conversationId: await agentConversation(tx, prepared, id, m.name, host.projectRoot),
+              ...(m.to ? { to: m.to } : {}),
+              ...(hasProfile(m) ? { profileFromManifest: true } : {}),
+              conversationId: await agentConversation(tx, prepared, id, m.name),
               state: 'stopped',
             },
-            subscribers: [m.to],
+            ...profileOf(m),
+            subscribers: m.to ? [m.to] : [],
             runs: [],
             createdAt: now,
             updatedAt: now,
@@ -245,22 +292,30 @@ export function supervisor(
           }
         else if (sub?.scope === 'project') {
           const before = sub.script!.to
-          sub.subscribers = [...new Set([...sub.subscribers.filter((s) => s !== before), m.to])]
+          if (m.to !== before || (!m.prompt && !sub.subscribers.length))
+            sub.subscribers = [
+              ...new Set([...sub.subscribers.filter((s) => s !== before), ...(m.to ? [m.to] : [])]),
+            ]
           delete sub.script!.secrets
+          delete sub.script!.to
+          const profile = profileFor(sub, m)
+          for (const key of RUN_PROFILE) delete sub[key]
           sub.name = m.name
+          Object.assign(sub, profile)
           Object.assign(sub.script!, {
             ask: m.ask,
             once: m.once,
-            to: m.to,
+            ...(m.to ? { to: m.to } : {}),
             ...(m.secrets ? { secrets: m.secrets } : {}),
+            ...(hasProfile(m) ? { profileFromManifest: true } : {}),
           })
           sub.updatedAt = now
         }
       }
       for (const sub of Object.values(state.automations)) {
         if (!gone(sub)) continue
-        // The scan may predate a manifest a create has since published: forget only what is still gone.
-        if (trust && (await exists(join(projectDir(sub.id), MANIFEST)))) continue
+        const publishedSinceScan = trust && (await exists(join(projectDir(sub.id), MANIFEST)))
+        if (publishedSinceScan) continue
         delete state.automations[sub.id]
         stops.push({
           id: sub.id,
@@ -272,14 +327,7 @@ export function supervisor(
     }, BACKGROUND_CONTEXT)
     for (const stop of removed) await apply(stop)
   }
-  /** Create, inside `tx`, the ownerless conversation of automation `id`'s agent. */
-  async function agentConversation(
-    tx: Tx,
-    prepared: Prepared,
-    id: string,
-    name: string,
-    cwd: string,
-  ) {
+  async function agentConversation(tx: Tx, prepared: Prepared, id: string, name: string) {
     const child = await host.need(SubagentsApi).createChild(tx, {
       owner: { kind: 'ownerless' },
       definition: prepared.profile,
@@ -288,25 +336,19 @@ export function supervisor(
       metadata: host.metadata,
       label: WatcherLabel,
       title: `${id} · ${name}`,
-      cwd,
+      cwd: host.projectRoot,
     })
     return child.id
   }
-  /** The agent a new automation conversation is configured from, and whose model and tools it copies: the caller, else @ultimate. */
-  async function agentFor(caller?: number): Promise<Prepared> {
-    const profile = (
-      await discoverAgents(host.ultimateRoot, host.projectRoot, host.userHome, host.modelRuntime)
-    ).definitions.find((d) => d.name === 'watcher')
+  async function agentFor(caller?: ConversationId): Promise<Prepared> {
+    const profile = (await agentDefinitions(host)).definitions.find((d) => d.name === 'watcher')
     if (!profile) throw new Error('Missing watcher agent definition')
     const parentId =
       caller ?? (await host.need(SubagentsApi).standing('ultimate', BACKGROUND_CONTEXT))
-    const conversation = await host
-      .harness()
-      .conversation(parentId as ConversationId, BACKGROUND_CONTEXT)
+    const conversation = await host.harness().conversation(parentId, BACKGROUND_CONTEXT)
     if (!conversation) throw new Error(`Unknown caller #${parentId}`)
     return { profile, parent: await conversation.agent(BACKGROUND_CONTEXT) }
   }
-  /** What a watcher is told about its automation, at creation and on each failure. */
   const brief = (sub: Automation) =>
     [
       `You own automation ${sub.id} "${sub.name}".`,
@@ -314,7 +356,7 @@ export function supervisor(
       `Mode: ${sub.script!.once ? 'one-shot' : 'recurring'}`,
       `Named secret environment variables: ${sub.script!.secrets?.join(', ') || 'none'}`,
       `Executable: ${runPath(sub)}`,
-      `Persistent memory: ${join(folder(sub.id), 'state')} ($AUTOMATION_STATE).`,
+      `Persistent memory: the folder ${join(folder(sub.id), 'state')} ($AUTOMATION_STATE); keep files inside it, such as $AUTOMATION_STATE/state.json.`,
       ...(sub.scope === 'project'
         ? [
             `This is a project automation: run and ${MANIFEST} are committed in ${projectDir(sub.id)}, and run starts in ${host.projectRoot}. After you change run, say that the change is uncommitted in the project checkout.`,
@@ -336,26 +378,45 @@ export function supervisor(
         .slice(-lines)
         .join('\n')
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ''
+      if (isMissing(error)) return ''
       throw error
     }
   }
-  const Deliver = defineTask<Delivery, { phase: 'deliver' }, null>({
+  const Deliver = defineTask<Delivery, { phase: 'reset' } | { phase: 'deliver' }, null>({
     name: 'ultimate.automation-delivery',
     version: 1,
-    initial: () => ({ phase: 'deliver' }),
+    initial: (input) => ({ phase: input.reset ? 'reset' : 'deliver' }),
     phases: {
+      reset: async (task, runtime, ctx) => {
+        const { sub, reset } = task.input
+        await apply({ id: sub.id, action: 'reset', ...reset! })
+        if (reset!.stopWatcher)
+          await (
+            await runtime.conversation(sub.script!.conversationId, ctx)
+          )?.abort(ctx, { background: true })
+        await runtime.commit(() => ({ status: 'running', checkpoint: { phase: 'deliver' } }), ctx)
+      },
       deliver: async (task, runtime, ctx) => {
         const { sub, event, kind, text, targets } = task.input
-        if (kind === 'writing') await mkdir(join(folder(sub.id), 'state'), { recursive: true })
+        const now = (await runtime.snapshot(Automations, ctx))?.automations[sub.id]
+        const toWatcherOfStoppedAutomation =
+          (kind === 'writing' || kind === 'failed') &&
+          (!now || (!now.enabled && now.script?.state !== 'writing'))
+        if (kind === 'writing' && !toWatcherOfStoppedAutomation)
+          await mkdir(join(folder(sub.id), 'state'), { recursive: true })
         const content =
           kind === 'writing'
             ? `${brief(sub)}\nWrite and briefly test run, then use automation resume {id:"${sub.id}"}. Ending your turn before resume or escalate escalates it.`
             : kind === 'failed'
               ? `Automation ${sub.id} "${sub.name}" failed (${sub.script!.failures ?? 1} of ${FAILURE_LIMIT} in a row; the ${FAILURE_LIMIT}rd escalates by itself): ${text}\nInvestigate, fix run, and use automation resume, or automation escalate with a clear reason when it cannot work. Ending your turn without resuming escalates it.\n${sub.scope === 'project' ? `${brief(sub)}\n` : ''}Last 50 log lines:\n${await tail(sub.id)}`
-              : `Automation ${sub.id} "${sub.name}" ${kind}: ${text}`
-        // Read only for an escalation, which already messages @ultimate.
-        const ultimate =
+              : `Automation ${sub.id} "${sub.name}" ${kind}${
+                  text.trim()
+                    ? `: ${text}`
+                    : kind === 'fired' && sub.schedule
+                      ? ` (${describeSchedule(sub.schedule)})`
+                      : ''
+                }`
+        const alreadyMessagedUltimate =
           kind === 'escalated'
             ? (await runtime.snapshot(Standing, ROOT_CONVERSATION_ID, ctx))?.ultimate
             : undefined
@@ -368,35 +429,44 @@ export function supervisor(
               `automations:${sub.id}:${event}:ultimate`,
               ctx,
             )
-        for (const target of targets) {
-          // `@name` follows the standing agent to its conversation of the moment, across chapters; one not made yet
-          // is made now, as a message to it would.
-          const id = (
+        for (const target of toWatcherOfStoppedAutomation ? [] : targets) {
+          const id =
             typeof target === 'string'
               ? await host.need(SubagentsApi).standing(target.slice(1), ctx)
               : target
-          ) as ConversationId
-          // The escalation message already reached @ultimate.
-          if (kind === 'escalated' && id === ultimate) continue
-          // A lander conversation is its log and takes no input; a subscriber stored before that stays harmless.
-          if ((await runtime.snapshot(host.metadata, id, ctx))?.label === 'lander') continue
+          if (kind === 'escalated' && id === alreadyMessagedUltimate) continue
+          const index = await runtime.snapshot(
+            host.need(WorkspacesApi).doc,
+            ROOT_CONVERSATION_ID,
+            ctx,
+          )
+          const isReadOnlyLander = Object.values(index?.landerConversations ?? {}).includes(id)
+          if (isReadOnlyLander) continue
           const requestId = `automations:${sub.id}:${event}:${target}`
           const conversation = await runtime.conversation(id, ctx)
           if (!conversation) throw new Error(`Automation ${sub.id}: conversation #${id} is missing`)
-          // Pi admits requestId in the submission transaction, including queued follow-ups.
-          await conversation.submit(
-            {
-              type: 'input',
-              content,
-              whenBusy: 'followUp',
-              requestId,
-              entry: {
-                kind: `automations.${kind}`,
-                data: { id: sub.id, name: sub.name, text },
+          const starter =
+            kind === 'fired' || kind === 'finished'
+              ? await host.want(Branches)?.starter(id, ctx)
+              : undefined
+          const input: InputSubmissionDraft = {
+            type: 'input',
+            content:
+              starter === undefined
+                ? content
+                : `${content}\nYour final answer reaches #${starter}. When nothing needs its attention, end your turn with no text: an empty answer sends nothing.`,
+            whenBusy: 'followUp',
+            requestId,
+            entry: {
+              kind: `automations.${kind}`,
+              data: {
+                id: sub.id,
+                name: sub.name,
+                text,
               },
             },
-            ctx,
-          )
+          }
+          await conversation.submit(input, ctx)
         }
         await runtime.commit(() => terminal, ctx)
       },
@@ -410,6 +480,7 @@ export function supervisor(
     event: number | string,
     kind: Delivery['kind'],
     text: string,
+    reset?: Reset,
   ) {
     await tx.createTask(
       Deliver,
@@ -418,6 +489,7 @@ export function supervisor(
         event,
         kind,
         text,
+        ...(reset ? { reset } : {}),
         targets:
           kind === 'writing' || kind === 'failed'
             ? [sub.script!.conversationId]
@@ -430,8 +502,6 @@ export function supervisor(
   function cleanup(id: string, pid: number, run?: Run): Promise<void> {
     if (run?.cleanup) return run.cleanup
     const work = (async () => {
-      // The pid file stays until the whole group is confirmed gone, and never names a replacement when removed.
-      // A run's own group is identified by its unreaped leader, a crashed host's by its pid file.
       await stopGroup(pid, {
         pidFile: join(folder(id), 'pid'),
         leader: run?.group,
@@ -443,16 +513,14 @@ export function supervisor(
     })()
     if (!run) return work
     run.cleanup = work.catch((error: unknown) => {
-      // Keep the pid file and allow a later close/open to retry cleanup after a failed kill.
-      delete run.cleanup
+      retryCleanup(run)
       throw error
     })
     return run.cleanup
   }
-  /**
-   * Inside `tx`: fail script `sub` for `reason`: it stops, its subscribers are woken and @ultimate is messaged. The
-   * tool's escalate, the third failure in a row and a watcher that stops mid-repair all end here.
-   */
+  function retryCleanup(run: Run) {
+    delete run.cleanup
+  }
   async function escalate(tx: Tx, sub: Automation, reason: string) {
     sub.enabled = false
     sub.script!.state = 'failed'
@@ -475,28 +543,28 @@ export function supervisor(
     }
     if (run?.child.pid) await cleanup(id, run.child.pid, run)
     else if (run && runs.get(id) === run) runs.delete(id)
-    if (shared.closing && !run) return
+    if (reloadStableProcessState.closing && !run) return
     await host.harness().commit(async (tx) => {
       const sub = (await tx.doc(Automations)).automations[id]
       if (!sub || (run && sub.script!.pid !== run.child.pid)) return
       const done = sub.script!.once && sub.script!.state === 'done'
-      const stopped = !!run?.stopped || shared.closing
+      const stopped = !!run?.stopped || reloadStableProcessState.closing
       if (!stopped && sub.script!.state !== 'running' && !done) return
-      // A recurring script that printed DONE and exited 0 asked to stop: the same state as pause, with nobody woken.
       const said = run?.done
-      const finished = !sub.script!.once && !stopped && !done && said !== undefined && code === 0
-      // A fired one-shot is already done in its FIRE commit, so any other unplanned exit is a failure.
-      // Shutdown keeps running automations enabled for reopen.
+      const cleanRecurringExit =
+        !sub.script!.once && !stopped && !done && said !== undefined && code === 0
       const now = Date.now()
-      const failed = !finished && !stopped && !done
-      if (finished) {
+      const failed = !cleanRecurringExit && !stopped && !done
+      if (cleanRecurringExit || done)
+        await concludeWatcher(host, tx, sub.script!.conversationId, sub.script!.conversationId)
+      if (cleanRecurringExit) {
         sub.script!.state = 'stopped'
         sub.enabled = false
       } else if (failed) {
         sub.script!.state = 'investigating'
-        // A script that ran for an hour worked: this exit starts a new count.
-        const healthy = !!sub.script!.startedAt && now - sub.script!.startedAt >= HEALTHY_MS
-        sub.script!.failures = healthy ? 1 : (sub.script!.failures ?? 0) + 1
+        const ranLongEnoughToResetFailures =
+          !!sub.script!.startedAt && now - sub.script!.startedAt >= FAILURE_RESET_AFTER_RUNNING_MS
+        sub.script!.failures = ranLongEnoughToResetFailures ? 1 : (sub.script!.failures ?? 0) + 1
       }
       sub.updatedAt = sub.script!.exitedAt = now
       if (code !== null) sub.script!.exitCode = code
@@ -506,7 +574,7 @@ export function supervisor(
         code,
         ...(signal ? { signal } : {}),
       })
-      if (finished) await host.emit(tx, Done, { id, ...(said ? { text: said } : {}) })
+      if (cleanRecurringExit) await host.emit(tx, Done, { id, ...(said ? { text: said } : {}) })
       else if (sub.script!.state === 'done') sub.enabled = false
       else if (failed) {
         const reason = error ?? `Process exited with code ${code}${signal ? ` (${signal})` : ''}`
@@ -520,10 +588,10 @@ export function supervisor(
     }, BACKGROUND_CONTEXT)
   }
   async function stopProcess(id: string, pid?: number, reason: Run['stopped'] = 'pause') {
-    // Receipts target the process present at mutation time, never a later start.
     if (!pid) return
     const run = runs.get(id)
-    if (run && run.child.pid !== pid) return
+    const receiptTargetsReplacedProcess = run && run.child.pid !== pid
+    if (receiptTargetsReplacedProcess) return
     if (run) {
       run.stopped = reason
       run.active = false
@@ -541,17 +609,13 @@ export function supervisor(
     }
   }
   async function launchRun(id: string, previousPid?: number) {
-    if (shared.closing) throw new Error('Automation supervisor is closing')
+    if (reloadStableProcessState.closing) throw new Error('Automation supervisor is closing')
     const sub = await snapshot(id)
     if (!sub.enabled || sub.script!.state !== 'running') return
     const current = runs.get(id)
-    // A replay of a start receipt (including after onOpen reconciliation) reuses this process.
-    if (
-      current?.active &&
-      current.child.pid === sub.script!.pid &&
-      current.child.pid !== previousPid
-    )
-      return
+    const replayAlreadyLaunchedProcess =
+      current?.active && current.child.pid === sub.script!.pid && current.child.pid !== previousPid
+    if (replayAlreadyLaunchedProcess) return
     await stopProcess(id, current?.child.pid, 'restart')
     const recorded = await readPid(id)
     if (recorded) await cleanup(id, recorded)
@@ -568,10 +632,9 @@ export function supervisor(
       env[name] = value
     }
     await access(runPath(sub), constants.X_OK)
-    if (shared.closing) throw new Error('Automation supervisor is closing')
+    if (reloadStableProcessState.closing) throw new Error('Automation supervisor is closing')
     let group: Group
     try {
-      // The script waits behind the handshake until its pid file is written.
       group = spawnGroup(runPath(sub), [], {
         cwd: sub.scope === 'project' ? host.projectRoot : dir,
         env,
@@ -597,8 +660,7 @@ export function supervisor(
     child.on('close', (code, signal) => {
       enqueue(() => finish(id, run, code, signal ?? undefined, run.error))
     })
-    // Hold output until the pid and Started event are committed, even for an immediately exiting script.
-    run.queue = host.harness().commit(async (tx) => {
+    const committedPidAndStarted = host.harness().commit(async (tx) => {
       const saved = (await tx.doc(Automations)).automations[id]
       if (!saved || !saved.enabled || saved.script!.state !== 'running') {
         run.active = false
@@ -614,6 +676,7 @@ export function supervisor(
         await host.emit(tx, Started, { id, pid: child.pid })
       }
     }, BACKGROUND_CONTEXT)
+    run.queue = committedPidAndStarted
     function enqueue(work: () => Promise<void>) {
       run.queue = run.queue
         .then(work)
@@ -622,35 +685,45 @@ export function supervisor(
           await finish(id, run, null, undefined, String(error))
         })
         .catch((error: unknown) => {
-          // If storage itself failed, no durable recovery can be scheduled; retain a loud host diagnostic.
           host.notice(`Automation ${id} recovery could not be recorded: ${String(error)}`)
         })
     }
-    async function line(text: string, stdout: boolean) {
+    const pendingLines: { text: string; stdout: boolean }[] = []
+    function line(text: string, stdout: boolean) {
+      pendingLines.push({ text, stdout })
+      if (pendingLines.length === 1) enqueue(lines)
+    }
+    async function lines() {
+      const batch = pendingLines.splice(0)
       if (!run.active) return
       const path = join(dir, 'output.log')
-      await appendFile(path, `${text}\n`)
+      await appendFile(path, batch.map(({ text }) => `${text}\n`).join(''))
       const output = await readFile(path, 'utf8')
       const trimmed = trimLog(output)
       if (trimmed !== output) await writeFile(path, trimmed)
-      const fire = fireText(text, stdout)
-      const done = doneText(text, stdout)
-      if (done !== undefined) run.done = done
+      const fires: string[] = []
+      for (const { text, stdout } of batch) {
+        const fire = fireText(text, stdout)
+        if (fire !== undefined) fires.push(fire)
+        const done = doneText(text, stdout)
+        if (done !== undefined) run.done = done
+      }
       await host.harness().commit(async (tx) => {
         const saved = (await tx.doc(Automations)).automations[id]
         if (!saved || saved.script!.pid !== child.pid || saved.script!.state !== 'running') return
         saved.script!.lastOutputAt = saved.updatedAt = Date.now()
-        if (fire === undefined || run.afterFire) return
-        // A FIRE is the script doing its job: earlier failures no longer count toward escalation.
-        delete saved.script!.failures
-        await fireAutomation(tx, saved, Date.now(), fire)
-        if (!saved.enabled) {
-          run.stopped = 'pause'
-          run.afterFire = true
-        } else if (saved.script!.once) {
-          saved.script!.state = 'done'
-          saved.enabled = false
-          run.afterFire = true
+        for (const fire of fires) {
+          if (run.afterFire) return
+          resetFailuresOnSuccessfulFire(saved)
+          await fireAutomation(tx, saved, Date.now(), fire)
+          if (!saved.enabled) {
+            run.stopped = 'pause'
+            run.afterFire = true
+          } else if (saved.script!.once) {
+            saved.script!.state = 'done'
+            saved.enabled = false
+            run.afterFire = true
+          }
         }
       }, BACKGROUND_CONTEXT)
       if (run.afterFire && child.pid) {
@@ -670,21 +743,22 @@ export function supervisor(
         while ((index = pending.indexOf('\n')) !== -1) {
           const text = pending.slice(0, index).replace(/\r$/, '')
           pending = pending.slice(index + 1)
-          enqueue(() => line(text, stdout))
+          line(text, stdout)
         }
-        // Bound memory for scripts that produce output without newlines; only a complete line can FIRE.
-        if (Buffer.byteLength(pending) > 256 * 1024) {
-          const text = pending
+        if (Buffer.byteLength(pending) > MAX_UNTERMINATED_OUTPUT_BYTES) {
+          line(pending, false)
           pending = ''
-          enqueue(() => line(text, false))
         }
       })
       stream.on('end', () => {
-        if (pending) enqueue(() => line(pending, stdout))
+        if (pending) line(pending, stdout)
       })
     }
     await run.queue
     if (!run.active && !run.afterFire) await stopProcess(id, child.pid)
+  }
+  function resetFailuresOnSuccessfulFire(sub: Automation) {
+    delete sub.script!.failures
   }
   async function effect(value: Effect) {
     if (value.action === 'resume') {
@@ -694,7 +768,11 @@ export function supervisor(
         await finish(value.id, undefined, null, undefined, String(error))
         throw error
       }
-    } else await stopProcess(value.id, value.previousPid)
+    } else {
+      await stopProcess(value.id, value.previousPid)
+      if (value.action === 'reset')
+        await rm(join(folder(value.id), 'state'), { recursive: true, force: true })
+    }
   }
   async function apply(value?: Effect) {
     if (!value) return
@@ -702,27 +780,21 @@ export function supervisor(
     const work = previous.then(async () => {
       await effect(value)
     })
-    // A failed start has already become an investigating automation; it must not block its repair.
-    const settled = work.catch(() => {})
-    effects.set(value.id, settled)
+    const done = settled(work)
+    effects.set(value.id, done)
     try {
       await work
     } finally {
-      if (effects.get(value.id) === settled) effects.delete(value.id)
+      if (effects.get(value.id) === done) effects.delete(value.id)
     }
   }
-  /**
-   * A watcher gave its final answer. When its script is still being written or investigated and no input waits for
-   * it, nobody would ever look again: escalate with its answer. A replay finds the script failed and does nothing.
-   */
-  async function watcherYielded(conversationId: number, answer: string) {
+  async function watcherYielded(conversationId: ConversationId, answer: string) {
     await host.harness().commit(async (tx) => {
       const sub = Object.values((await tx.doc(Automations)).automations).find(
         (a) => a.script?.conversationId === conversationId,
       )
       if (!sub?.enabled || !['writing', 'investigating'].includes(sub.script!.state)) return
-      if ((await tx.doc(InboxDoc, conversationId as ConversationId)).items.length) return
-      // A brief or failure committed but not yet delivered is still coming: the watcher will look again.
+      if ((await tx.doc(InboxDoc, conversationId)).items.length) return
       for (const live of ['pending', 'running'] as const) {
         let cursor: Cursor | undefined
         do {
@@ -731,12 +803,10 @@ export function supervisor(
             100,
             cursor,
           )
-          if (
-            page.items.some((task) =>
-              (task.input as Delivery).targets.includes(sub.script!.conversationId),
-            )
+          const briefOrFailureStillComing = page.items.some((task) =>
+            (task.input as Delivery).targets.includes(sub.script!.conversationId),
           )
-            return
+          if (briefOrFailureStillComing) return
           cursor = page.next
         } while (cursor)
       }
@@ -754,32 +824,31 @@ export function supervisor(
     return { ...json(sub), alive: groupAlive(sub.script?.pid) }
   }
   const close = async () => {
-    shared.closing = true
-    // A pending launch may be reading secrets or checking its executable; it must settle before cleanup.
+    reloadStableProcessState.closing = true
     await Promise.allSettled(launches)
     for (const [id, run] of runs) await stopProcess(id, run.child.pid, 'shutdown')
   }
   const open = async () => {
-    shared.closing = false
-    let folders: Dirent[]
+    reloadStableProcessState.closing = false
+    let runtimeFoldersBeyondLedger: Dirent[]
     try {
-      folders = await readdir(join(host.userHome, '.ultimate/automations', basename(host.home)), {
+      runtimeFoldersBeyondLedger = await readdir(chapterIsolatedRuntimeRoot(), {
         withFileTypes: true,
       })
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      folders = []
+      if (!isMissing(error)) throw error
+      runtimeFoldersBeyondLedger = []
     }
-    // Sweep files, not ledger records: stop/delete may have committed just before a crash.
-    for (const entry of folders) {
+    for (const entry of runtimeFoldersBeyondLedger) {
       if (!entry.isDirectory() || !isId(entry.name)) continue
       const pid = await readPid(entry.name)
       if (pid) await cleanup(entry.name, pid, runs.get(entry.name))
     }
-    // A project automation whose folder is gone, or whose project is no longer chosen, is forgotten before restarts.
     await discover()
-    const state = await host.harness().snapshot(Automations, BACKGROUND_CONTEXT)
-    for (const sub of Object.values(state?.automations ?? {})) {
+    const restartStateAfterDiscovery = await host
+      .harness()
+      .snapshot(Automations, BACKGROUND_CONTEXT)
+    for (const sub of Object.values(restartStateAfterDiscovery?.automations ?? {})) {
       if (sub.script?.state !== 'running' || !sub.enabled) continue
       try {
         await launch(sub.id)
@@ -805,6 +874,7 @@ export function supervisor(
     projectDir,
     manifest,
     committedManifest,
+    profileOf,
     snapshot,
     validId,
     agentConversation,

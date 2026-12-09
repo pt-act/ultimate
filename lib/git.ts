@@ -1,50 +1,70 @@
-import { readdir, realpath } from 'node:fs/promises'
+import { readdir, realpath, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { exec } from './exec.ts'
+import { ignoring, isMissing, meansNone } from './errors.shared.ts'
 
-/** Where and how long a git command runs; defaults: 30 seconds, 1 MiB of output. `timeout: 0` waits indefinitely. */
 export type GitOptions = { cwd: string; timeout?: number; maxBuffer?: number; signal?: AbortSignal }
 
-/** Run git in `cwd` and return its trimmed stdout; a failure rejects with execFile's error, stderr in its message. */
+export const slowGitTimeoutMs = 300_000
+
 export async function git(cwd: string | GitOptions, ...args: string[]) {
-  const options = typeof cwd === 'string' ? { cwd } : cwd
-  const { stdout } = await exec('git', args, { timeout: 30000, maxBuffer: 1024 * 1024, ...options })
+  const { timeout = 30000, ...options } = typeof cwd === 'string' ? { cwd } : cwd
+  const { stdout } = await exec('git', args, { maxBuffer: 1024 * 1024, ...options, timeout }).catch(
+    (error: Error & { killed?: boolean }) => {
+      if (!error.killed) throw error
+      throw new Error(
+        `git ${args[0]} timed out after ${timeout / 1000} s in ${options.cwd}; run it there by hand to see how long it takes`,
+        { cause: error },
+      )
+    },
+  )
   return stdout.trim()
+}
+
+export async function refFiles(cwd: string, branch?: string) {
+  const [gitDir, common] = (
+    await git(cwd, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')
+  ).split('\n')
+  const ref = branch
+    ? `refs/heads/${branch}`
+    : await git(cwd, 'symbolic-ref', '--quiet', 'HEAD').catch(meansNone)
+  return [join(gitDir, 'HEAD'), join(common, 'packed-refs'), ...(ref ? [join(common, ref)] : [])]
+}
+
+export async function inWorkTree(cwd: string): Promise<boolean> {
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if (await stat(join(dir, '.git')).then(() => true, ignoring(isMissing))) return true
+    if (dirname(dir) === dir) return false
+  }
 }
 
 export const noRepository = 'Isolation needs a Git repository'
 export const noCommit = 'Isolation needs a first commit'
 
-/** Whether the repository holding `cwd` (or `cwd` itself, outside Git) has nothing in it but `.git`. */
 export async function empty(cwd: string) {
-  const top = await git(cwd, 'rev-parse', '--show-toplevel').catch(
-    // Outside Git the folder itself is what a new repository would hold.
+  const repositoryRootOrNewRepositoryFolder = await git(cwd, 'rev-parse', '--show-toplevel').catch(
     () => cwd,
   )
-  return (await readdir(top)).every((name) => name === '.git')
+  return (await readdir(repositoryRootOrNewRepositoryFolder)).every((name) => name === '.git')
 }
 
-/** The checkout and branch an isolate of `cwd` would branch from, or why there is none. */
 export async function isolatable(
   cwd: string,
 ): Promise<{ source: string; target: string } | { reason: string }> {
-  const top = await git(cwd, 'rev-parse', '--show-toplevel').catch(
-    // Outside Git there is nothing to branch from; the reason says so.
-    () => undefined,
-  )
+  const top = await git(cwd, 'rev-parse', '--show-toplevel').catch(meansNone)
   if (!top) return { reason: noRepository }
   const source = await realpath(top)
   const target = await git(source, 'symbolic-ref', '--quiet', '--short', 'HEAD').catch(() => '')
   if (!target) return { reason: 'Isolation needs a checked-out branch' }
   if (!(await git(source, 'rev-parse', '--verify', '--quiet', 'HEAD').catch(() => '')))
     return { reason: noCommit }
-  // A preview lands on its own branch, never on the branch of the checkout it previews.
-  const preview = process.env.ULTIMATE_PREVIEW_BRANCH
+  const previewLandingBranch = process.env.ULTIMATE_PREVIEW_BRANCH
   const project = process.env.ULTIMATE_PROJECT
   if (
-    preview &&
+    previewLandingBranch &&
     project &&
     source === (await realpath(await git(project, 'rev-parse', '--show-toplevel')))
   )
-    return { source, target: preview }
+    return { source, target: previewLandingBranch }
   return { source, target }
 }

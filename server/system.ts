@@ -1,3 +1,4 @@
+import { watch } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import {
   arch,
@@ -10,17 +11,21 @@ import {
   totalmem,
   userInfo,
 } from 'node:os'
-import { relative, basename, join } from 'node:path'
+import { relative, join } from 'node:path'
 import { projectSkills } from './skills.ts'
-import { projectSetup, projectSettings } from './project-setup.ts'
+import { projectName, projectSetup, projectSettings } from '../lib/project-setup.ts'
 import { loadProjectContextFiles } from '@earendil-works/pi-coding-agent'
 import type { ExtensionInfo, SystemInfo } from '../shared/protocol.ts'
 import type { Watch } from './extensions.ts'
 import type { PreparedHost } from './harness.ts'
 import { watchRoots } from './watch-roots.ts'
 import { exec as run } from '../lib/exec.ts'
+import { deadline } from '../lib/timers.shared.ts'
+import { corePath } from '../lib/layers.ts'
+import { meansNone, rebuiltOnOpen } from '../lib/errors.shared.ts'
+import { closeOnWatchError } from '../lib/watch.ts'
+import type { Cancel } from '../lib/timers.shared.ts'
 
-/** The skills the Info tab lists, with their scope and overrides, and Pi's load diagnostics as text. */
 export function skillInfo({
   skills,
   diagnostics,
@@ -41,6 +46,26 @@ export function skillInfo({
     })),
   }
 }
+export function parseGitStatus(
+  output: string,
+): Pick<SystemInfo['code'], 'branch' | 'sha' | 'dirty'> {
+  let branch = ''
+  let sha = ''
+  let dirty = false
+  for (const line of output.split('\n')) {
+    if (!line) continue
+    if (line.startsWith('# branch.oid ')) {
+      const oid = line.slice('# branch.oid '.length)
+      if (oid !== '(initial)') sha = oid.slice(0, 7)
+    } else if (line.startsWith('# branch.head ')) {
+      const head = line.slice('# branch.head '.length)
+      if (head !== '(detached)') branch = head
+    } else if (!line.startsWith('# ')) {
+      dirty = true
+    }
+  }
+  return { branch, sha, dirty }
+}
 async function bytes(path: string) {
   try {
     return (await stat(path)).size
@@ -52,7 +77,7 @@ export async function createSystem(
   host: PreparedHost,
   watchRepo: Watch,
   url: string,
-  registry: (() => ExtensionInfo[]) & { diagnostics: () => string[] },
+  registry: (() => ExtensionInfo[]) & { diagnostics: () => Promise<string[]> },
   emit: (info: SystemInfo) => void,
   notice: (message: string) => void = () => {},
   processInfo: { activationError?: string } = {},
@@ -69,25 +94,19 @@ export async function createSystem(
   }
   let value: SystemInfo
   let previous = ''
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let cancelRefresh: Cancel | undefined
   let lastGit = 0
   let closed = false
   let chain = Promise.resolve()
   const reportError = (error: unknown) => notice(`System refresh failed: ${String(error)}`)
   async function refresh(git = false) {
     if (git) {
-      const command = async (args: string[]) => {
-        try {
-          return (await run('git', args, { cwd: host.ultimateRoot })).stdout.trim()
-        } catch {
-          return ''
-        }
-      }
+      const status = await run('git', ['status', '--porcelain=v2', '--branch'], {
+        cwd: host.ultimateRoot,
+      }).catch(meansNone)
       code = {
         ultimateRoot: host.ultimateRoot,
-        branch: await command(['branch', '--show-current']),
-        sha: await command(['rev-parse', '--short', 'HEAD']),
-        dirty: (await command(['status', '--porcelain'])).length > 0,
+        ...parseGitStatus(status?.stdout ?? ''),
         coreStale,
       }
       lastGit = Date.now()
@@ -102,7 +121,7 @@ export async function createSystem(
       build: host.build(),
       project: {
         root: host.projectRoot,
-        name: basename(host.projectRoot),
+        name: projectName(host.projectRoot, settings),
         ...(await projectSetup(host.projectRoot, host.userHome)),
         settings,
         ...(settingsError ? { settingsError } : {}),
@@ -138,50 +157,58 @@ export async function createSystem(
       code,
       web: web(),
       extensions: registry(),
-      extensionDiagnostics: registry.diagnostics(),
+      extensionDiagnostics: await registry.diagnostics(),
       ...skillInfo(projectSkills(host)),
       contextFiles: loadProjectContextFiles({
         cwd: host.projectRoot,
         agentDir: join(host.userHome, '.ultimate'),
       }).map((file) => file.path),
     }
-    // Free memory and database sizes change all the time: new streams get them fresh, but alone they broadcast nothing,
-    // since every tab re-renders whatever reads the system info on each broadcast.
-    const json = JSON.stringify({
+    const withoutVolatileSizeAndMemory = JSON.stringify({
       ...value,
       machine: { ...value.machine, freeMemory: 0 },
       persistence: { ...value.persistence, sizeBytes: 0, walBytes: 0 },
     })
-    if (json !== previous) {
-      previous = json
+    if (withoutVolatileSizeAndMemory !== previous) {
+      previous = withoutVolatileSizeAndMemory
       emit(value)
     }
   }
+  const changed = () => {
+    if (!closed) chain = chain.then(() => refresh()).catch(reportError)
+    return chain
+  }
+  const secrets = join(host.userHome, '.ultimate/secrets.json')
   const schedule = (_event?: string, path?: string | null) => {
-    if (path && /^(server|shared)\//.test(relative(host.ultimateRoot, path))) {
+    if (path === secrets) {
+      rebuiltOnOpen('open reads secrets again', changed())
+      rebuiltOnOpen(
+        'open checks provider auth again',
+        host.modelRuntime.refresh({ allowNetwork: false }),
+      )
+      return
+    }
+    if (path && corePath(relative(host.ultimateRoot, path))) {
       coreStale = true
       code.coreStale = true
     }
-    if (closed || timer) return
-    timer = setTimeout(
-      () => {
-        timer = undefined
-        chain = chain.then(() => refresh(true)).catch(reportError)
-      },
-      Math.max(100, 2000 - (Date.now() - lastGit)),
-    )
+    if (closed || cancelRefresh) return
+    cancelRefresh = deadline(Math.max(100, 2000 - (Date.now() - lastGit)), () => {
+      cancelRefresh = undefined
+      chain = chain.then(() => refresh(true)).catch(reportError)
+    })
   }
-  // Not the storage home: it changes with every conversation update (conversations.json), each refresh runs git, and
-  // nothing broadcast reads it (database sizes are left out above).
   const unwatch = watchRepo((watcher) => {
-    watcher.add([
+    const sourceRootsExcludingStorageHome = [
       host.ultimateRoot,
       join(host.projectRoot, '.ultimate'),
       join(host.userHome, '.ultimate/extensions'),
       join(host.userHome, '.ultimate/skills'),
       join(host.projectRoot, '.agents/skills'),
       join(host.projectRoot, '.pi/skills'),
-    ])
+    ]
+    const secretsClearMissingSecretNotices = secrets
+    watcher.add([...sourceRootsExcludingStorageHome, secretsClearMissingSecretNotices])
     const stopRoots = watchRoots([join(host.projectRoot, '.ultimate')], (root) => {
       watcher.add(root)
       schedule()
@@ -192,17 +219,26 @@ export async function createSystem(
       watcher.off('all', schedule)
     }
   })
+  const gitDir = await run('git', ['rev-parse', '--absolute-git-dir'], {
+    cwd: host.ultimateRoot,
+  }).then(({ stdout }) => stdout.trim(), meansNone)
+  const headMoves = gitDir
+    ? closeOnWatchError(
+        watch(gitDir, (_event, name) => {
+          if (name?.startsWith('HEAD')) schedule()
+        }),
+        gitDir,
+      )
+    : undefined
   await refresh(true)
   return {
     current: () => value,
-    changed() {
-      if (!closed) chain = chain.then(() => refresh()).catch(reportError)
-      return chain
-    },
+    changed,
     async close() {
       closed = true
-      clearTimeout(timer)
+      cancelRefresh?.()
       unwatch()
+      headMoves?.close()
       await chain
     },
   }

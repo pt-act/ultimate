@@ -1,4 +1,3 @@
-/** Agent definitions: parsing, discovery across the `agents/` folders, and the agent change a definition makes. */
 import { readdir, readFile, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { clampThinkingLevel } from '@earendil-works/pi-ai'
@@ -6,17 +5,22 @@ import type { ModelThinkingLevel } from '@earendil-works/pi-ai'
 import type { Agent, AgentChange } from '@earendil-works/pi-durable'
 import { parseFrontmatter, resolveCliModel } from '@earendil-works/pi-coding-agent'
 import type { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent'
-import type { Source } from '../server/project.ts'
+import { discoveryRoots } from './project-paths.ts'
+import type { Source } from './project-paths.ts'
 import { writeTextAtomically } from './json-file.ts'
-import { isIconName, isMarkTint, markTints } from './marks.ts'
-import type { MarkTint } from './marks.ts'
-import { DEFAULT_FAMILY, definitionRuns, isFamilyName, refOf } from './families.ts'
-import { readFamilies } from './families-settings.ts'
-// oxlint-disable-next-line no-restricted-imports -- agent discovery follows the core project trust decision
-import { projectDecision, useProjectSetup } from '../server/project-setup.ts'
-// oxlint-disable-next-line no-restricted-imports -- extension-owned definitions follow the same enabled folders as their facets
-import { discoverExtensions } from '../server/discovery.ts'
+import { isIconName, isMarkTint, markTints } from './marks.shared.ts'
+import type { MarkTint } from './marks.shared.ts'
+import { DEFAULT_FAMILY, definitionRuns, isFamilyName, refName, refOf } from './families.shared.ts'
+import type { Families } from './families.shared.ts'
+import { familiesPath, readFamilies } from './families-settings.ts'
+import { projectDecision, readDecision, useProjectSetup } from './project-setup.ts'
+import { discoverExtensions } from './discovery.ts'
+import { isMissing } from './errors.shared.ts'
+import { fileMemo } from './memo.ts'
+import type { FileMemoState } from './memo.ts'
+import type { ExtensionHost } from '../server/extensions.ts'
 
+type DeferredToolNamesWhenInheritingAll = string[]
 export interface AgentDefinition {
   name: string
   description: string
@@ -24,34 +28,22 @@ export interface AgentDefinition {
   instructions: string
   model?: { provider: string; modelId: string }
   thinking?: ModelThinkingLevel
-  /** The model family it runs on unless it pins a model or settings assign it another (lib/families.ts). */
   family?: string
-  /** What it runs on once the families are applied; discovery sets it. */
   runs?: ReturnType<typeof definitionRuns>
   tools?: string[]
-  /** Tools overlays added to a definition without a `tools` list: it has every tool already, and deferred ones load. */
-  addTools?: string[]
+  addTools?: DeferredToolNamesWhenInheritingAll
   denyTools?: string[]
+  skills?: string[]
   isolate?: 'none' | 'worktree'
-  /** A standing agent: one conversation per project, started on first use. */
   resident?: boolean
-  /** Requests on an `openai-codex/` or `openai/` model go on the priority (fast) tier; the fast extension reads it. */
+  chapters?: 'continue' | 'fresh'
   fast?: boolean
-  /** `false`: its conversations get no automatic summaries (intent, title, reply activity, spawn refresh, abstract). */
   summaries?: boolean
-  /** A standing agent's display name in the UI, such as `Atlas`; its `@name` stays its address. */
   title?: string
-  /** A standing agent's mark: a lucide icon name; an unknown one shows the default glyph. */
   icon?: string
-  /** A standing agent's mark colour. */
   tint?: MarkTint
-  /** Overlay files whose settings, `addTools` and body discovery merged into this definition, in order. */
   overlays?: string[]
 }
-/**
- * The model a preview runs every agent on, from `ULTIMATE_MODEL` (`provider/id`), which the parent's `instance.model`
- * setting sets; undefined outside a preview or when the parent opted out.
- */
 export function previewModel(env: NodeJS.ProcessEnv = process.env) {
   const value = env.ULTIMATE_MODEL
   const slash = value?.indexOf('/') ?? -1
@@ -62,32 +54,26 @@ export function previewModel(env: NodeJS.ProcessEnv = process.env) {
 type ModelRef = { provider: string; modelId: string }
 type Listed = { provider: string; id: string }
 
-/** Whether `ref` is among `available`, the models with a login here (`ModelRuntime.getAvailableSnapshot()`). */
 export const hasLogin = (available: readonly Listed[], ref: ModelRef | undefined) =>
   !!ref && available.some((model) => model.provider === ref.provider && model.id === ref.modelId)
 
-/**
- * The model a conversation runs on when nothing pins one: a preview's, else the default family's (`family`), else
- * Pi's default, the first of them with a login here. When none has one, the first configured one all the same: its
- * login is gone, and the fallback card asks the user, rather than a model nobody chose (rog, 2026-10-29: a logged-out
- * Claude Code default started a branch on a paid Anthropic key). Only with nothing configured, the first model with a
- * login. Undefined while none has one.
- */
 export function defaultModel(
   available: readonly Listed[],
   settings: Pick<SettingsManager, 'getDefaultProvider' | 'getDefaultModel'>,
   family?: ModelRef,
 ): ModelRef | undefined {
-  const first = available[0]
+  const firstLoggedInModel = available[0]
   return (
     configuredModel(available, settings, family) ??
-    configured(settings, family)[0] ??
-    (first && { provider: first.provider, modelId: first.id })
+    configuredModelsInPriorityOrder(settings, family)[0] ??
+    (firstLoggedInModel && {
+      provider: firstLoggedInModel.provider,
+      modelId: firstLoggedInModel.id,
+    })
   )
 }
 
-/** A preview's model, the default family's and Pi's default, those that name one, in that order. */
-const configured = (
+const configuredModelsInPriorityOrder = (
   settings: Pick<SettingsManager, 'getDefaultProvider' | 'getDefaultModel'>,
   family?: ModelRef,
 ) =>
@@ -97,37 +83,73 @@ const configured = (
     { provider: settings.getDefaultProvider(), modelId: settings.getDefaultModel() },
   ].filter((ref): ref is ModelRef => !!ref?.provider && !!ref.modelId)
 
-/**
- * A preview's model, else the default family's (`family`), else Pi's default, each only when it has a login here:
- * `defaultModel` without its last resort.
- */
 export function configuredModel(
   available: readonly Listed[],
   settings: Pick<SettingsManager, 'getDefaultProvider' | 'getDefaultModel'>,
   family?: ModelRef,
 ): ModelRef | undefined {
-  return configured(settings, family).find((ref) => hasLogin(available, ref))
+  return configuredModelsInPriorityOrder(settings, family).find((ref) => hasLogin(available, ref))
 }
 
+type DefaultSettings = Pick<
+  SettingsManager,
+  'getDefaultProvider' | 'getDefaultModel' | 'getDefaultThinkingLevel'
+>
 type DefaultHost = {
   modelRuntime: Pick<ModelRuntime, 'getAvailableSnapshot'>
-  settings: Pick<SettingsManager, 'getDefaultProvider' | 'getDefaultModel'>
+  settings: DefaultSettings
   userHome: string
   projectRoot: string
 }
 
-/** The model of the project's default family, when it names one; else the default is Pi's. */
 export const familyDefault = async (host: Pick<DefaultHost, 'userHome' | 'projectRoot'>) =>
   refOf((await readFamilies(host.userHome, host.projectRoot)).families[DEFAULT_FAMILY].model)
 
-/** `defaultModel` for a host's model runtime, its project's default family and Pi settings. */
-export const hostDefaultModel = async (host: DefaultHost) =>
-  defaultModel(host.modelRuntime.getAvailableSnapshot(), host.settings, await familyDefault(host))
+export function defaultAgent(
+  available: readonly Listed[],
+  settings: DefaultSettings,
+  family: Families['families'][string],
+): { model?: ModelRef; thinkingLevel?: ModelThinkingLevel } {
+  const model = defaultModel(available, settings, refOf(family.model))
+  const thinkingLevel = family.thinking ?? settings.getDefaultThinkingLevel()
+  return { ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}) }
+}
 
-/**
- * The agent change a definition makes over `parent`: the explicit model, else the definition's pin when it has a login
- * here, else the parent's. In a preview, its model replaces every other choice.
- */
+export const hostDefault = async (host: DefaultHost) =>
+  defaultAgent(
+    host.modelRuntime.getAvailableSnapshot(),
+    host.settings,
+    (await readFamilies(host.userHome, host.projectRoot)).families[DEFAULT_FAMILY],
+  )
+
+export function onFamily(
+  definition: AgentDefinition,
+  name: string,
+  families: Families,
+  available: readonly Listed[],
+): AgentDefinition {
+  const names = Object.keys(families.families).join(', ')
+  if (!Object.hasOwn(families.families, name))
+    throw new Error(`Unknown family: ${name}. Families: ${names}`)
+  const runs = definitionRuns({ family: name }, families)
+  if (runs.model && !previewModel() && !hasLogin(available, runs.model))
+    throw new Error(`No login for ${refName(runs.model)} (family ${name}). Families: ${names}`)
+  return { ...definition, runs }
+}
+
+export function definitionFamily(
+  definition: AgentDefinition | undefined,
+  change: Pick<AgentChange, 'model'>,
+): string | null {
+  const runs = definition?.runs
+  if (runs?.via !== 'family' || !runs.family) return null
+  if (!runs.model || previewModel()) return runs.family
+  const model = change.model
+  const stillOnAssignedFamilyModel =
+    model?.provider === runs.model.provider && model.modelId === runs.model.modelId
+  return stillOnAssignedFamilyModel ? runs.family : null
+}
+
 export function definitionAgent(
   definition: AgentDefinition | undefined,
   parent: Agent,
@@ -145,10 +167,11 @@ export function definitionAgent(
   } = {},
 ): AgentChange {
   const excludeTools = [...excluded, ...(definition?.denyTools ?? [])]
-  // Discovery resolved the definition's family; a definition made elsewhere runs on its own pin.
-  const wanted = definition?.runs ? definition.runs.model : definition?.model
-  const pin = hasLogin(modelRuntime.getAvailableSnapshot(), wanted) ? wanted : undefined
-  const ref = previewModel() ?? overrideModel ?? pin ?? parent.model
+  const familyResolvedModelOrOwnPin = definition?.runs ? definition.runs.model : definition?.model
+  const loggedInPin = hasLogin(modelRuntime.getAvailableSnapshot(), familyResolvedModelOrOwnPin)
+    ? familyResolvedModelOrOwnPin
+    : undefined
+  const ref = previewModel() ?? overrideModel ?? loggedInPin ?? parent.model
   const model = ref && modelRuntime.getModel(ref.provider, ref.modelId)
   const thinking =
     overrideThinking ??
@@ -157,18 +180,25 @@ export function definitionAgent(
   const tools = [
     ...new Map([...parent.tools, ...parent.deferred].map((tool) => [tool.name, tool])).values(),
   ]
-  const named = [...(definition?.tools ?? []), ...(definition?.addTools ?? [])]
+  const listed = definition?.tools?.includes('message')
+    ? [...definition.tools, 'ask']
+    : definition?.tools
+  const named = [...(listed ?? []), ...(definition?.addTools ?? [])]
+  const offered = tools.filter(
+    (tool) => !excludeTools.includes(tool.name) && (!listed || listed.includes(tool.name)),
+  )
+  const scriptOnly = offered.some((tool) => tool.name === 'codemode')
+    ? parent.callable.filter(
+        (tool) => tool.callers?.includes('model') === false && !excludeTools.includes(tool.name),
+      )
+    : []
   return {
     modelTools: {
       add: tools.filter(
         (tool) => tool.deferred && !excludeTools.includes(tool.name) && named.includes(tool.name),
       ),
     },
-    tools: tools.filter(
-      (tool) =>
-        !excludeTools.includes(tool.name) &&
-        (!definition?.tools || definition.tools.includes(tool.name)),
-    ),
+    tools: [...offered, ...scriptOnly],
     extensions: parent.extensions.filter(
       (extension) => !excludeExtensions.includes(extension.name),
     ),
@@ -181,13 +211,10 @@ export function definitionAgent(
 export interface AgentDiscovery {
   definitions: (AgentDefinition & { source: Source })[]
   errors: { name: string; path: string; source: Source; error: string }[]
-  /** User and project files that replace a built-in definition whole instead of extending it with `addTools`. */
   replaced: { name: string; path: string; source: Source }[]
-  /** The user's choice on the project's `.ultimate/` setup; its definitions apply only once trusted. */
   projectSetup: 'trusted' | 'declined' | 'undecided'
 }
-// Pi's levels; `satisfies` fails the type check when Pi adds or drops one.
-const levels = {
+const exhaustivePiThinkingLevels = {
   off: true,
   minimal: true,
   low: true,
@@ -204,8 +231,10 @@ const fields = new Set([
   'family',
   'tools',
   'denyTools',
+  'skills',
   'isolate',
   'resident',
+  'chapters',
   'fast',
   'summaries',
   'title',
@@ -213,7 +242,6 @@ const fields = new Set([
   'tint',
 ])
 
-/** The settings a definition or overlay may set; `denyTools` is additive when merged. */
 function parseSettings(frontmatter: Record<string, unknown>): Partial<
   Pick<
     AgentDefinition,
@@ -222,9 +250,11 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
     | 'family'
     | 'isolate'
     | 'resident'
+    | 'chapters'
     | 'fast'
     | 'summaries'
     | 'denyTools'
+    | 'skills'
     | 'title'
     | 'icon'
     | 'tint'
@@ -239,9 +269,11 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
     family,
     isolate,
     resident,
+    chapters,
     fast,
     summaries,
     denyTools,
+    skills,
     title,
     icon,
     tint,
@@ -250,16 +282,23 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
     throw new Error('family must be a family name: lowercase letters, digits and -')
   if (denyTools !== undefined && !isTools(denyTools))
     throw new Error('denyTools must be a list of tool names')
+  if (skills !== undefined && !isTools(skills))
+    throw new Error('skills must be a list of skill names')
   if (description !== undefined && (typeof description !== 'string' || !description.trim()))
     throw new Error('description is required')
-  if (thinking !== undefined && (typeof thinking !== 'string' || !Object.hasOwn(levels, thinking)))
-    throw new Error(`thinking must be one of ${Object.keys(levels).join(', ')}`)
+  if (
+    thinking !== undefined &&
+    (typeof thinking !== 'string' || !Object.hasOwn(exhaustivePiThinkingLevels, thinking))
+  )
+    throw new Error(`thinking must be one of ${Object.keys(exhaustivePiThinkingLevels).join(', ')}`)
   if (model !== undefined && (typeof model !== 'string' || !model.trim()))
     throw new Error('model must be a nonempty string')
   if (isolate !== undefined && isolate !== 'none' && isolate !== 'worktree')
     throw new Error('isolate must be none or worktree')
   if (resident !== undefined && typeof resident !== 'boolean')
     throw new Error('resident must be a boolean')
+  if (chapters !== undefined && chapters !== 'continue' && chapters !== 'fresh')
+    throw new Error('chapters must be continue or fresh')
   if (fast !== undefined && typeof fast !== 'boolean') throw new Error('fast must be a boolean')
   if (summaries !== undefined && typeof summaries !== 'boolean')
     throw new Error('summaries must be a boolean')
@@ -276,9 +315,11 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
     ...(family ? { family: family } : {}),
     ...(isolate ? { isolate: isolate } : {}),
     ...(resident !== undefined ? { resident: resident } : {}),
+    ...(chapters === undefined ? {} : { chapters }),
     ...(fast !== undefined ? { fast } : {}),
     ...(summaries !== undefined ? { summaries } : {}),
     ...(denyTools !== undefined ? { denyTools } : {}),
+    ...(skills !== undefined ? { skills } : {}),
     ...(title !== undefined ? { title: title.trim() } : {}),
     ...(icon !== undefined ? { icon } : {}),
     ...(tint !== undefined ? { tint } : {}),
@@ -288,19 +329,16 @@ function parseSettings(frontmatter: Record<string, unknown>): Partial<
 const isTools = (tools: unknown): tools is string[] =>
   Array.isArray(tools) && tools.every((tool) => typeof tool === 'string')
 
-/** A definition file: Pi's YAML frontmatter with Ultimate's fields, and the instructions as its body. */
 export function parseDefinition(
   text: string,
   path: string,
 ): Omit<AgentDefinition, 'model'> & { model?: string } {
   const { frontmatter, body } = parseFrontmatter(text)
-  // Without a frontmatter block Pi returns no fields; YAML may also parse to a list or a scalar.
-  if (
+  const missingFrontmatterFields =
     typeof frontmatter !== 'object' ||
     Array.isArray(frontmatter) ||
     !Object.keys(frontmatter).length
-  )
-    throw new Error('Expected frontmatter fields between --- lines')
+  if (missingFrontmatterFields) throw new Error('Expected frontmatter fields between --- lines')
   const { name, tools } = frontmatter
   const unknown = Object.keys(frontmatter).find((key) => !fields.has(key))
   if (unknown) throw new Error(`Unknown field: ${unknown}`)
@@ -320,7 +358,6 @@ export function parseDefinition(
   }
 }
 
-/** A model reference resolved as Pi's CLI resolves it; a `provider/id:level` model also sets the thinking level. */
 function resolveModel(
   cliModel: string | undefined,
   cliThinking: ModelThinkingLevel | undefined,
@@ -338,11 +375,6 @@ function resolveModel(
   }
 }
 
-/**
- * An overlay, marked by `addTools` (empty when it only changes settings): it extends the definition of the same name
- * an earlier folder holds. Its settings replace that definition's, its `addTools` join its tool list, its `denyTools`
- * join its deny list, and its body is appended to its instructions, so the earlier file stays the instructions' source.
- */
 export function parseOverlay(text: string, path: string, modelRuntime: ModelRuntime) {
   const { frontmatter, body } = parseFrontmatter(text)
   const { name, addTools } = frontmatter
@@ -367,55 +399,139 @@ const isOverlay = (text: string) => {
   return typeof frontmatter === 'object' && !Array.isArray(frontmatter) && 'addTools' in frontmatter
 }
 
-/** A definition file read and its model resolved, as discovery and saving accept it. */
 function readDefinition(text: string, path: string, modelRuntime: ModelRuntime): AgentDefinition {
   const { model, thinking, ...definition } = parseDefinition(text, path)
   return { ...definition, ...resolveModel(model, thinking, modelRuntime) }
 }
 
-/** Enabled extensions' definitions are built-ins, before user/project definitions and overlays. */
 export async function agentRoots(ultimateRoot: string, projectRoot: string, userHome: string) {
-  const extensions = await discoverExtensions(ultimateRoot, projectRoot, userHome)
-  return [
+  const extensions = (await discoverExtensions(ultimateRoot, projectRoot, userHome)).filter(
+    (extension) => extension.enabled,
+  )
+  const trust = readDecision(projectRoot, userHome)
+  const projectAgents = join(projectRoot, '.ultimate/agents')
+  const errors: AgentDiscovery['errors'] = [
+    ...extensions.flatMap((extension) =>
+      extension.error === undefined
+        ? []
+        : [
+            {
+              name: extension.name,
+              path: extension.path,
+              source: extension.source,
+              error: extension.error,
+            },
+          ],
+    ),
+    ...(trust.error === undefined
+      ? []
+      : [
+          {
+            name: projectAgents,
+            path: projectAgents,
+            source: 'project' as const,
+            error: trust.error,
+          },
+        ]),
+  ]
+  const roots = [
     { source: 'builtin' as const, path: join(ultimateRoot, 'agents') },
     ...extensions
-      .filter((extension) => extension.enabled && extension.files.includes('agents'))
+      .filter((extension) => extension.files.includes('agents'))
       .map((extension) => ({ source: 'builtin' as const, path: join(extension.path, 'agents') })),
     { source: 'user' as const, path: join(userHome, '.ultimate/agents') },
-    ...(useProjectSetup(projectRoot, userHome)
-      ? [{ source: 'project' as const, path: join(projectRoot, '.ultimate/agents') }]
-      : []),
+    ...(trust.decision === true ? [{ source: 'project' as const, path: projectAgents }] : []),
+  ]
+  return Object.assign(roots, { errors })
+}
+
+export async function discoveryPaths(ultimateRoot: string, projectRoot: string, userHome: string) {
+  const roots = await agentRoots(ultimateRoot, projectRoot, userHome)
+  const files = await Promise.all(
+    roots.map(async ({ path }) =>
+      (await readdir(path).catch((): string[] => [])).map((name) => join(path, name)),
+    ),
+  )
+  const extensionFolders = (
+    await Promise.all(
+      discoveryRoots(ultimateRoot, projectRoot, userHome).map(async ({ path }) => {
+        const folder = join(path, 'extensions')
+        const names = await readdir(folder).catch((): string[] => [])
+        return [folder, ...names.map((name) => join(folder, name))]
+      }),
+    )
+  ).flat()
+  return [
+    ...roots.map((root) => root.path),
+    ...files.flat(),
+    ...extensionFolders,
+    ...extensionFolders.flatMap((folder) => [join(folder, 'api.ts'), join(folder, 'agents')]),
+    join(projectRoot, '.ultimate/agents'),
+    join(userHome, '.ultimate/settings.json'),
+    join(projectRoot, '.ultimate/settings.json'),
+    join(userHome, '.ultimate/trust.json'),
+    familiesPath(userHome),
   ]
 }
 
-/**
- * Definitions from `agents/` in Ultimate's clone, `~/.ultimate/`, and the project's `.ultimate/`; a later file wins
- * by name, unless it is an overlay (marked by `addTools`), which extends the earlier one.
- */
+type DiscoveryState = FileMemoState<AgentDiscovery> & {
+  snapshot?: readonly unknown[]
+  snapshots: number
+}
+
+export function agentDefinitions(
+  host: Pick<
+    ExtensionHost,
+    'resource' | 'ultimateRoot' | 'projectRoot' | 'userHome' | 'modelRuntime'
+  >,
+  projectRoot = host.projectRoot,
+): Promise<AgentDiscovery> {
+  const { ultimateRoot, userHome, modelRuntime } = host
+  const byReader = host.resource(
+    `agents.discovery-by-reader:${projectRoot}`,
+    () => new WeakMap<typeof discoverAgents, DiscoveryState>(),
+  )
+  const state = byReader.get(discoverAgents) ?? { snapshots: 0 }
+  byReader.set(discoverAgents, state)
+  return fileMemo(
+    {
+      paths: () => discoveryPaths(ultimateRoot, projectRoot, userHome),
+      read: () => discoverAgents(ultimateRoot, projectRoot, userHome, modelRuntime),
+      key: () => {
+        const replacedWhenModelsOrLoginsChange = modelRuntime.getAvailableSnapshot()
+        if (replacedWhenModelsOrLoginsChange !== state.snapshot) state.snapshots++
+        state.snapshot = replacedWhenModelsOrLoginsChange
+        return String(state.snapshots)
+      },
+    },
+    state,
+  )()
+}
+
 export async function discoverAgents(
   ultimateRoot: string,
   projectRoot: string,
   userHome: string,
   modelRuntime: ModelRuntime,
-  /** A file read as if absent: saving an overlay diffs against what applies without it. */
-  skip?: string,
+  skipOverlayToReadItsBase?: string,
 ): Promise<AgentDiscovery> {
   const definitions = new Map<string, AgentDefinition & { source: Source }>()
-  const errors: AgentDiscovery['errors'] = []
+  const roots = await agentRoots(ultimateRoot, projectRoot, userHome)
+  const errors: AgentDiscovery['errors'] = [...roots.errors]
   const builtins = new Set<string>()
   const replaced: AgentDiscovery['replaced'] = []
-  for (const { source, path: directory } of await agentRoots(ultimateRoot, projectRoot, userHome)) {
+  for (const { source, path: directory } of roots) {
     let files: string[]
     try {
       files = await readdir(directory)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      if (!isMissing(error))
         errors.push({ name: directory, path: directory, source, error: String(error) })
       continue
     }
     for (const file of files.filter((entry) => entry.endsWith('.md')).toSorted()) {
       const path = join(directory, file)
-      if (path === skip) continue
+      if (path === skipOverlayToReadItsBase) continue
       try {
         const text = await readFile(path, 'utf8')
         if (isOverlay(text)) {
@@ -423,10 +539,10 @@ export async function discoverAgents(
           const base = definitions.get(overlay.name)
           if (!base) throw new Error(`addTools needs an earlier definition named ${overlay.name}`)
           const heading = source === 'user' ? 'User additions' : 'Project additions'
-          // A family without a model of its own replaces the model an earlier file pins.
           const { model: _pin, ...unpinned } = base
+          const familyReplacesEarlierPin = overlay.settings.family && !overlay.settings.model
           definitions.set(overlay.name, {
-            ...(overlay.settings.family && !overlay.settings.model ? unpinned : base),
+            ...(familyReplacesEarlierPin ? unpinned : base),
             ...overlay.settings,
             ...(overlay.settings.denyTools
               ? {
@@ -435,7 +551,6 @@ export async function discoverAgents(
                   ],
                 }
               : {}),
-            // A list grows; a base that inherits every tool keeps the names, so deferred ones load.
             ...(base.tools
               ? { tools: [...new Set([...base.tools, ...overlay.addTools])] }
               : overlay.addTools.length
@@ -471,7 +586,6 @@ export async function discoverAgents(
   }
 }
 
-/** The fields a definition file's frontmatter may carry besides its name; `model` is `provider/id`. */
 export interface DefinitionFields {
   description: string
   model?: string
@@ -479,8 +593,10 @@ export interface DefinitionFields {
   family?: string
   tools?: string[]
   denyTools?: string[]
+  skills?: string[]
   isolate?: 'none' | 'worktree'
   resident?: boolean
+  chapters?: 'continue' | 'fresh'
   fast?: boolean
   summaries?: boolean
   title?: string
@@ -488,21 +604,22 @@ export interface DefinitionFields {
   tint?: MarkTint
 }
 
-/** A flow list of tool names; in a flow list, commas and brackets end an item too. */
-const toolList = (tools: string[]) =>
-  `[${tools.map((tool) => (/^[\w.-]+$/.test(tool) ? scalar(tool) : JSON.stringify(tool))).join(', ')}]`
+const toolList = (tools: string[]) => {
+  const safeUnquotedFlowItem = /^[\w.-]+$/
+  return `[${tools.map((tool) => (safeUnquotedFlowItem.test(tool) ? scalar(tool) : JSON.stringify(tool))).join(', ')}]`
+}
 
-/** A YAML scalar: plain when it reads back as the same string, else JSON, which YAML reads as a quoted string. */
 function scalar(value: string) {
   try {
-    if (parseFrontmatter(`---\nvalue: ${value}\n---\n`).frontmatter.value === value) return value
+    const plainScalarRoundTripsUnchanged =
+      parseFrontmatter(`---\nvalue: ${value}\n---\n`).frontmatter.value === value
+    if (plainScalarRoundTripsUnchanged) return value
   } catch {
-    // Invalid plain YAML is serialized as a quoted JSON string below.
+    return JSON.stringify(value)
   }
   return JSON.stringify(value)
 }
 
-/** The Markdown file of a definition, in the shape of the built-in ones. */
 export function serializeDefinition(
   name: string,
   frontmatter: DefinitionFields,
@@ -516,8 +633,10 @@ export function serializeDefinition(
     ...(frontmatter.family ? [`family: ${scalar(frontmatter.family)}`] : []),
     ...(frontmatter.tools ? [`tools: ${toolList(frontmatter.tools)}`] : []),
     ...(frontmatter.denyTools?.length ? [`denyTools: ${toolList(frontmatter.denyTools)}`] : []),
+    ...(frontmatter.skills ? [`skills: ${toolList(frontmatter.skills)}`] : []),
     ...(frontmatter.isolate === 'worktree' ? ['isolate: worktree'] : []),
     ...(frontmatter.resident !== undefined ? [`resident: ${frontmatter.resident}`] : []),
+    ...(frontmatter.chapters ? [`chapters: ${frontmatter.chapters}`] : []),
     ...(frontmatter.fast ? ['fast: true'] : []),
     ...(frontmatter.summaries === false ? ['summaries: false'] : []),
     ...(frontmatter.title ? [`title: ${scalar(frontmatter.title)}`] : []),
@@ -527,7 +646,6 @@ export function serializeDefinition(
   return `---\n${lines.join('\n')}\n---\n\n${instructions.trim()}\n`
 }
 
-/** The folder a user or project definition is written to; the project's only once its setup is chosen as local. */
 function scopeRoot(scope: 'user' | 'project', projectRoot: string, userHome: string) {
   if (scope === 'user') return join(userHome, '.ultimate/agents')
   if (!useProjectSetup(projectRoot, userHome))
@@ -535,10 +653,6 @@ function scopeRoot(scope: 'user' | 'project', projectRoot: string, userHome: str
   return join(projectRoot, '.ultimate/agents')
 }
 
-/**
- * Write `<scope>/agents/<name>.md` atomically, after it reads back as discovery reads it; an invalid definition
- * throws and writes nothing. A built-in is never changed: saving one writes an override into the scope.
- */
 export async function saveDefinition(
   roots: { projectRoot: string; userHome: string },
   modelRuntime: ModelRuntime,
@@ -549,17 +663,11 @@ export async function saveDefinition(
 ) {
   const directory = scopeRoot(scope, roots.projectRoot, roots.userHome)
   const text = serializeDefinition(name, frontmatter, instructions)
-  // Reading it back checks the name before it becomes a path.
-  const definition = readDefinition(text, join(directory, `${name}.md`), modelRuntime)
-  await writeTextAtomically(definition.path, text)
-  return { ...definition, source: scope }
+  const validatedBeforePathWrite = readDefinition(text, join(directory, `${name}.md`), modelRuntime)
+  await writeTextAtomically(validatedBeforePathWrite.path, text)
+  return { ...validatedBeforePathWrite, source: scope }
 }
 
-/**
- * Save the form of a definition overlays extend as the overlay `<scope>/agents/<name>.md`: only what differs from
- * the definition that applies without that file, so the base stays the source of its instructions and tool list.
- * A change an overlay cannot express (removing a base tool, rewriting the base instructions) throws and writes nothing.
- */
 export async function saveOverlay(
   roots: { ultimateRoot: string; projectRoot: string; userHome: string },
   modelRuntime: ModelRuntime,
@@ -569,8 +677,14 @@ export async function saveOverlay(
   instructions: string,
 ) {
   if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error('name must be a nonempty identifier')
-  const path = join(scopeRoot(scope, roots.projectRoot, roots.userHome), `${name}.md`)
   const { ultimateRoot, projectRoot, userHome } = roots
+  const directory = scopeRoot(scope, projectRoot, userHome)
+  const current = (
+    await discoverAgents(ultimateRoot, projectRoot, userHome, modelRuntime)
+  ).definitions.find((definition) => definition.name === name)
+  const path =
+    current?.overlays?.findLast((file) => dirname(file) === directory) ??
+    join(directory, `${name}.md`)
   const { definitions } = await discoverAgents(
     ultimateRoot,
     projectRoot,
@@ -580,12 +694,11 @@ export async function saveOverlay(
   )
   const base = definitions.find((definition) => definition.name === name)
   if (!base) throw new Error(`No definition named ${name} for an overlay to extend`)
-  // A project file applies over a user overlay, so the form shows it; saving it to the user file would copy it there.
-  const later = (await agentRoots(ultimateRoot, projectRoot, userHome))
+  const projectRootsInUserScope = (await agentRoots(ultimateRoot, projectRoot, userHome))
     .filter((root) => scope === 'user' && root.source === 'project')
     .map((root) => root.path)
   const shadowing = [base.path, ...(base.overlays ?? [])].find((file) =>
-    later.includes(dirname(file)),
+    projectRootsInUserScope.includes(dirname(file)),
   )
   if (shadowing) throw new Error(`${shadowing} applies over the ${scope} file: save to project`)
 
@@ -595,15 +708,14 @@ export async function saveOverlay(
   if (form.description.trim() !== base.description)
     settings.push(`description: ${scalar(form.description.trim())}`)
   const baseModel = base.model && `${base.model.provider}/${base.model.modelId}`
-  // A family replaces the model the base pins; without one, there is nothing to run on instead.
-  const unpin = !form.model && !!baseModel
-  if (unpin && !form.family) throw cannot('clear the model without a family')
+  const familyMustReplaceBasePin = !form.model && !!baseModel
+  if (familyMustReplaceBasePin && !form.family) throw cannot('clear the model without a family')
   if (form.model && form.model !== baseModel) settings.push(`model: ${scalar(form.model)}`)
   if (form.thinking !== base.thinking) {
     if (!form.thinking) throw cannot('clear thinking')
     settings.push(`thinking: ${scalar(form.thinking)}`)
   }
-  if (form.family !== base.family || unpin) {
+  if (form.family !== base.family || familyMustReplaceBasePin) {
     if (!form.family) throw cannot('clear the family')
     settings.push(`family: ${scalar(form.family)}`)
   }
@@ -611,20 +723,30 @@ export async function saveOverlay(
     settings.push(`isolate: ${form.isolate ?? 'none'}`)
   if ((form.resident ?? false) !== (base.resident ?? false))
     settings.push(`resident: ${form.resident ?? false}`)
+  if ((form.chapters ?? 'continue') !== (base.chapters ?? 'continue'))
+    settings.push(`chapters: ${form.chapters ?? 'continue'}`)
   if ((form.fast ?? false) !== (base.fast ?? false)) settings.push(`fast: ${form.fast ?? false}`)
   if ((form.summaries ?? true) !== (base.summaries ?? true))
     settings.push(`summaries: ${form.summaries ?? true}`)
   if (form.title && form.title !== base.title) settings.push(`title: ${scalar(form.title)}`)
   if (form.icon && form.icon !== base.icon) settings.push(`icon: ${scalar(form.icon)}`)
   if (form.tint && form.tint !== base.tint) settings.push(`tint: ${form.tint}`)
+  if (form.skills?.join() !== base.skills?.join()) {
+    if (!form.skills) throw cannot('give every skill back')
+    settings.push(`skills: ${toolList(form.skills)}`)
+  }
 
   if (!base.tools && form.tools) throw cannot('limit the tools of a definition that inherits all')
   if (base.tools && !form.tools) throw cannot('make it inherit every tool')
+  const baseDeny = base.denyTools ?? []
+  const undenied = baseDeny.filter((tool) => !form.denyTools?.includes(tool))
+  if (undenied.length) throw cannot(`allow ${undenied.join(', ')} again`)
   const removed = base.tools?.filter((tool) => !form.tools?.includes(tool)) ?? []
-  if (removed.length) throw cannot(`remove ${removed.join(', ')}`)
-  // A base that inherits every tool shows no list in the form, so the file keeps the names it adds (deferred ones).
+  const denyTools = [...new Set([...(form.denyTools ?? []), ...removed])].filter(
+    (tool) => !baseDeny.includes(tool),
+  )
   const addTools =
-    form.tools?.filter((tool) => !base.tools?.includes(tool)) ??
+    form.tools?.filter((tool) => !base.tools?.includes(tool) && !denyTools.includes(tool)) ??
     (await readFile(path, 'utf8').then(
       (text) => {
         const kept = parseFrontmatter(text).frontmatter.addTools
@@ -635,10 +757,6 @@ export async function saveOverlay(
         throw error
       },
     ))
-  const baseDeny = base.denyTools ?? []
-  const undenied = baseDeny.filter((tool) => !form.denyTools?.includes(tool))
-  if (undenied.length) throw cannot(`allow ${undenied.join(', ')} again`)
-  const denyTools = (form.denyTools ?? []).filter((tool) => !baseDeny.includes(tool))
   if (denyTools.length) settings.push(`denyTools: ${toolList(denyTools)}`)
 
   const start = base.instructions.trim()
@@ -646,16 +764,14 @@ export async function saveOverlay(
   if (!text.startsWith(start)) throw cannot('change the instructions it starts with')
   const heading = `## ${scope === 'user' ? 'User' : 'Project'} additions`
   let body = text.slice(start.length).trim()
-  if (body.startsWith(heading)) body = body.slice(heading.length).trim()
+  if (body.split(/\r?\n/, 1)[0] === heading) body = body.slice(heading.length).trim()
 
   const overlay = `---\n${[`name: ${scalar(name)}`, `addTools: ${toolList(addTools)}`, ...settings].join('\n')}\n---\n${body ? `\n${body}\n` : ''}`
-  // Reading it back resolves the model, so an unknown one writes nothing.
   parseOverlay(overlay, path, modelRuntime)
   await writeTextAtomically(path, overlay)
   return { path }
 }
 
-/** Remove a user or project definition file; a built-in of the same name applies again. */
 export async function deleteDefinition(
   roots: { projectRoot: string; userHome: string },
   scope: 'user' | 'project',
@@ -666,8 +782,7 @@ export async function deleteDefinition(
   try {
     await rm(path)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      throw new Error(`No ${scope} definition named ${name}`, { cause: error })
+    if (isMissing(error)) throw new Error(`No ${scope} definition named ${name}`, { cause: error })
     throw error
   }
   return { path }

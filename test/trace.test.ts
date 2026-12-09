@@ -1,9 +1,10 @@
+import type { ConversationId } from '@earendil-works/pi-durable'
 import { mkdir, symlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai/providers/faux'
 import { afterAll, expect, it, vi } from 'vitest'
 import { context, prepareHarness } from '../server/harness.ts'
-import { eventLog } from '../server/events.ts'
+import { eventLog, eventStatusReader } from '../server/events.ts'
 import { defineEvent } from '../shared/events.ts'
 import { createModels } from '@earendil-works/pi-ai/models'
 import { fauxProvider } from '@earendil-works/pi-ai/providers/faux'
@@ -125,7 +126,7 @@ it('traces an action through a service, its event and a reactor into another ser
     'go',
     { token: 'sentinel-token', nested: { secret: 's', value: 1 } },
     signal,
-    conversation,
+    conversation as ConversationId,
   )
   expect(result).toEqual({
     done: true,
@@ -272,7 +273,10 @@ it('records a failed model call by classification only, never the provider messa
   const faux = fauxProvider()
   const collection = createModels()
   collection.setProvider(faux.provider)
-  const models = guardToolArguments(collection, { begin: trace.begin, conversationOf: () => 7 })
+  const models = guardToolArguments(collection, {
+    begin: trace.begin,
+    conversationOf: (sessionId) => (sessionId === 's' ? (7 as ConversationId) : undefined),
+  })
   // Provider messages can echo the request: a prompt or a key must not reach the row.
   const errorMessage =
     '429 rate_limit_error: request "SENTINEL-PROMPT tell me the plan" with key sk-SENTINEL-SECRET'
@@ -291,6 +295,11 @@ it('records a failed model call by classification only, never the provider messa
   expect(classify('error', 'socket hang up: ECONNRESET at status: 503')).toBe(
     'error 503 ECONNRESET',
   )
+  // An overnight proxy outage left these as a bare `error` in the trace.
+  expect(classify('error', 'Model stream stalled: my-proxy sent nothing for 300 s')).toBe(
+    'error stalled',
+  )
+  expect(classify('error', 'Request timed out.')).toBe('error timeout')
 
   // A direct completeSimple call (health's pings) is one model row as well.
   faux.setResponses([fauxAssistantMessage('pong')])
@@ -303,6 +312,12 @@ it('records a failed model call by classification only, never the provider messa
     name: 'faux/faux-1',
     ok: true,
   })
+
+  // A side call carries a session id of its own; it is still the extension's call, not the conversation's turn.
+  faux.setResponses([fauxAssistantMessage('summary')])
+  await models.streamSimple(model, { messages: [] }, { sessionId: 's:side' }).result()
+  await until(() => trace.reader.query().length === 3)
+  expect(trace.reader.query()[2]).toMatchObject({ kind: 'model', caller: 'extension' })
   trace.close()
 })
 
@@ -464,7 +479,12 @@ it('writes a repeated poll that emits an event, with its chain, so its reactors 
   trace.open()
   // Real time: every poll here runs well within the minute a written one stands for its repeats.
   try {
-    const log = eventLog(() => opened.harness, trace.run, trace.keep)
+    const log = eventLog(
+      () => opened.harness,
+      () => eventStatusReader(prepared.eventStorage()),
+      trace.run,
+      trace.keep,
+    )
     const Pinged = defineEvent<{ fail: boolean }>('test.pinged')
     // A reactor reached through the event's copied context: one passes, one throws.
     const reactor = log.reactor('test/on-pinged', [Pinged], (_tx, event) => {
@@ -492,7 +512,7 @@ it('writes a repeated poll that emits an event, with its chain, so its reactors 
     // Repeats that emit are written with their chain, and each reactor run sits under its emitting call.
     await poll(false)
     await poll(true)
-    // The failing event stays pending and is retried on later commits, so it may run more than once.
+    // The failing event stays pending and is retried, so it may run more than once.
     await until(() => rows().some((row) => row.kind === 'reactor' && !row.ok))
     const reactors = rows().filter((row) => row.kind === 'reactor')
     expect(reactors[0]).toMatchObject({ ok: true })
@@ -545,6 +565,34 @@ it('keeps the newest rows within the cap, drops old ones, and records nothing wh
   capped.open()
   expect(capped.reader.query().map((row) => row.name)).toEqual(['two', 'three', 'four'])
   capped.close()
+})
+
+it('queries older trace windows with since and until past newer activity', async () => {
+  const file = join(await temp(), 'trace.sqlite')
+  const trace = callTrace(file)
+  trace.open()
+  const origin = Math.floor(Date.now() / 1000) * 1000 - 10_000
+  const iso = (second: number) => new Date(origin + second * 1000).toISOString()
+  const clock = vi.spyOn(performance, 'now')
+  try {
+    for (let second = 0; second < 6; second++) {
+      clock.mockReturnValue(origin + second * 1000 - performance.timeOrigin)
+      trace.run(call(`call-${second}`), () => second)
+    }
+  } finally {
+    clock.mockRestore()
+  }
+  const names = (query?: Parameters<typeof trace.reader.query>[0]) =>
+    trace.reader.query(query).map((row) => row.name)
+  expect(names({ limit: 2 })).toEqual(['call-4', 'call-5'])
+  expect(names({ since: iso(0), limit: 2 })).toEqual(['call-1', 'call-2'])
+  expect(names({ until: iso(4), limit: 2 })).toEqual(['call-2', 'call-3'])
+  expect(names({ since: iso(0), until: iso(3), limit: 10 })).toEqual(['call-1', 'call-2'])
+  expect(names({ since: iso(0), until: iso(5), limit: 2 })).toEqual(['call-1', 'call-2'])
+  expect(() => trace.reader.query({ since: 'not-a-time' })).toThrow('Invalid since')
+  expect(() => trace.reader.query({ until: 'not-a-time' })).toThrow('Invalid until')
+  expect(() => trace.reader.query({ since: 123 as never })).toThrow('Invalid since')
+  trace.close()
 })
 
 it('summarises values: secret keys redacted, long values cut, unserializable said so', () => {

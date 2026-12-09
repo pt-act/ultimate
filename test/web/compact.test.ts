@@ -1,5 +1,5 @@
-import type { EntryRecord } from '@earendil-works/pi-durable'
-import { describe, expect, it } from 'vitest'
+import type { EntryRecord, EntryId } from '@earendil-works/pi-durable'
+import { describe, expect, it, vi } from 'vitest'
 import {
   anchorSelector,
   compactRows,
@@ -8,11 +8,22 @@ import {
   isOpenIn,
   openIn,
   partsOf,
+  placeMarks,
   runOf,
   setAsideIds,
 } from '../../web/src/app/compact.ts'
 import type { CompactPart, WorkRun } from '../../web/src/app/compact.ts'
-import { threadRow } from '../../extensions/messages/data.tsx'
+import { threadRow } from '../../extensions/messages/data.web.ts'
+
+vi.mock('../../extensions/lineage/ui.tsx', async () => import('../../extensions/lineage/refs.ts'))
+vi.mock(
+  '../../extensions/workspaces/ui.tsx',
+  async () => import('../../extensions/workspaces/refs.ts'),
+)
+vi.mock(
+  '../../extensions/subagents/ui.tsx',
+  async () => import('../../extensions/subagents/refs.ts'),
+)
 
 let nextId = 1
 const entry = (kind: string, message?: object, data?: object) =>
@@ -205,14 +216,14 @@ describe('folded groups', () => {
   })
 
   it('finds a scroll anchor by its last entry, or a row inside an open run', () => {
-    expect(anchorSelector({ entryId: 3, last: 5, inner: false })).toBe(
+    expect(anchorSelector({ entryId: 3 as EntryId, last: 5, inner: false })).toBe(
       ':scope > [data-run-last="5"]',
     )
     // A row inside an open run, never the run that may carry the same id.
-    expect(anchorSelector({ entryId: 3, inner: true })).toBe(
+    expect(anchorSelector({ entryId: 3 as EntryId, inner: true })).toBe(
       '[data-run-last] [data-entry-id="3"]:not([data-run-last])',
     )
-    expect(anchorSelector({ entryId: 3, inner: false })).toBe('[data-entry-id="3"]')
+    expect(anchorSelector({ entryId: 3 as EntryId, inner: false })).toBe('[data-entry-id="3"]')
   })
 
   it('folds everything between two thread rows into one stretch', () => {
@@ -242,4 +253,14 @@ describe('folded groups', () => {
     const shown = [rows[0], rows[1], { entry: entry('lineage.note') }, rows[2]]
     expect(groupBetween(shown, thread).filter((row) => 'between' in row)).toHaveLength(1)
   })
+})
+
+it('places each transcript mark after the row that holds the newest shown entry up to it', () => {
+  const rows = [[10], [11, 12, 13], [20], [30]]
+  const placed = placeMarks(rows, (row) => row, [12, 25, 25, 5, 40, 11] as EntryId[])
+  expect([...placed].map(([row, marks]) => [row[0], marks])).toEqual([
+    [11, [11, 12]],
+    [20, [25]],
+    [30, [40]],
+  ])
 })

@@ -32,14 +32,61 @@ What Ultimate is and why it exists, in plain words: [danielgriesser.com/ultimate
   to every project.
 - **Built-ins you switch on and off.** A fresh Ultimate is Pi's coding agent with its built-ins: subagents, plans,
   documents, automations, remote access and the rest ship in the clone (see "Building blocks" below).
-- **A forest of conversation trees.** Each root keeps a read-only context: branch intents, latest conversation abstracts,
-  and landings with divergence and links back to their source. Talk to @ultimate in its conversation: it starts coordinator
-  branches that inherit a root's context before their prompt. Resuming a branch catches it up on what its tree learned.
-  @ultimate keeps each root's context accurate and compacts it without deleting history.
+- **A forest of conversation trees.** Talk to @ultimate in its conversation: it starts coordinator branches that do
+  the work and report back (see "How work is organised" below).
 - **You can build whole applications in it, too.** A surface is a full-screen app next to the docked agent.
   The point is an agent shaped for the project you work on.
 - **Lean and malleable.** Like Pi and Pi Durable, the core stays as small as possible and everything else is
   replaceable, including Ultimate itself: it runs this repository and can change its own code while you talk.
+
+## How work is organised: a forest of conversation trees
+
+A project is a forest of conversation trees, like commit histories.
+
+- **Roots** run no turns. Each keeps a project memory (decisions, facts, lessons by slug); a branch starts from the
+  root's memory index and recent landings. The root's read-only tally stays the browsable project context: branch
+  intents, latest conversation abstracts and landings with divergence and `#conversation/entry` breadcrumbs. The UI
+  calls a tally **context** and shows it as the read-only **History** page (the sidebar's project path opens it), with **Open in Zed** and **Back to
+  @ultimate**; the sidebar's Memory row shows the memory's estimated tokens (what a branch starts from) and opens the
+  Memory surface.
+  Start a project with @ultimate: Continue on Get ready, or **Set up with @ultimate** on the Start here card that
+  @ultimate's conversation shows until onboarding has run. It walks the user through Ultimate, handles setup
+  cards, reads the project and writes its first memories with `remember`; the user's answer about the project
+  becomes instructions, kept verbatim as a memory. The tally then builds up from branches and landings. @ultimate maintains memory with
+  `remember` and the memory review (`extensions/lineage/README.md`); the user can compact a tally with ⌘K
+  Compact while it is shown. A project has one root: independent work goes into branches.
+  Roots and standing agents are never concluded or cleared, only compacted.
+- **A branch** is a feature, a fix, an experiment. @ultimate picks a root by reading its tally, then starts a
+  coordinator branch that starts from its memory brief (or, without memories, its tally) before its prompt. A branch is never a subagent.
+- **Talk to @ultimate in its conversation.** The user's standing agent starts and steers branches there.
+  The first sidebar row (on phones, the top-bar **@ultimate** button) opens it; its messages and questions to you appear in that transcript.
+  Conversations and roots are not created by hand.
+  Use [Side chat](extensions/side-chat/README.md) to type or talk through a tangent without taking over the main conversation.
+- **Branches ask you in their own conversation.** A coordinator sends its decisions to @ultimate, which weighs in
+  (its picks, or deciding itself on a hands-off goal); the branch then asks you with a card there. The
+  conversation of the standing agent that started the branch (usually @ultimate) shows a pointer to it, and your
+  answer reaches that agent as a note.
+- **Coordinators carry the work.** A branch is the conversation; the coordinator is the agent that runs it, so the UI
+  labels it `branch · coordinator`. A branch plans, decides and verifies; subagents are for bounded execution and
+  reconnaissance, and the lander is the final gate on main.
+- **Zoom out when you need to.** Read any root or sibling with codemode `ultimate.entries(id)` and
+  `ultimate.search()`; commits name the conversation that made them (`Ultimate-Conversation` trailer).
+- **Talk across the tree without waking anyone.** `note` leaves context in another conversation for its next turn;
+  `notify` tells you when another conversation finishes. Resuming a branch tells it which new target commits overlap
+  the files it changed; what its siblings did stays in the root's tally.
+- **State divergence.** Reports and `workspace submit` say how the result differs from the task as given: new
+  agreements, a different approach or changed scope. Say "None" when it matches.
+- **Conclude** a conversation when its work is done; it stays readable and can be resumed. A branch whose submission
+  lands is concluded by the landing, unless work is still under way (a subagent, queued input, a background command),
+  and whoever started it wakes with the landing card; such a branch is concluded when a later run ends with nothing
+  under way, or its starter wakes once to conclude it. A failed submission wakes the branch to fix it and submit again.
+- **UI polish lands when the user says so.** For small look-and-feel work (an animation, a loading state, spacing,
+  a card), run preview rounds (the `ui-preview-round` skill) and do not `workspace submit` until the user has clicked
+  around and approved it. Larger UI features and anything with behaviour behind it land as usual.
+- **Hands-off goals.** ⌘K Go hands-off… puts @ultimate on a goal while the user is away: it gives the go, decisions
+  and preview approvals in their place and records each with its reason (`extensions/goal/README.md`).
+
+[extensions/lineage/README.md](extensions/lineage/README.md) has the mechanics.
 
 ## Start
 
@@ -49,21 +96,22 @@ Paste this into Claude Code (or any agent) to get set up:
 Set up Ultimate (https://github.com/HazAT/ultimate) on this machine and get me to my first prompt.
 
 Read these first; they are the source of truth, so follow them and don't invent steps: README.md (sections
-"Start", "Recommended models" and "In your project"), AGENTS.md ("How work is organised"), docs/running.md,
+"How work is organised", "Start", "Recommended models" and "In your project"), docs/running.md,
 and extensions/claude-code/README.md.
 
 Then:
 1. Check the prerequisites from README "Start": Node 26, pnpm, Git 2.54 or newer, and a Chromium for the screenshot tools. Tell me
    what is missing and how to install it on my system; ask before installing anything system-wide.
-2. Clone the repository unless I'm already in it, run `pnpm install`, then `pnpm link --global` so I get the
+2. Clone the repository unless I'm already in it, run `pnpm install`, then `pnpm add -g "$PWD"` so I get the
    `ultimate` command; if pnpm's global bin is not on my PATH yet, `pnpm setup` adds it.
 3. Model login, per "Recommended models": for Claude Code, install the CLI and let me run `claude auth login`
    myself; otherwise I log in from Ultimate's command palette (Ctrl+K, ⌘K on macOS) → "Log in to a provider".
    Never read, copy or handle my credentials.
-4. Start it: `pnpm start` runs Ultimate on its own repository, `ultimate` inside one of my projects runs it there.
-   Tell me to open the URL it prints (http://127.0.0.1:4747 for the first one), where Get ready asks for a login
-   and a model the first time.
-5. In a few sentences, using AGENTS.md "How work is organised", explain what I'll see: @ultimate in the first
+4. Start it: give me the command to run in my own terminal, `pnpm start` for Ultimate on its own repository or
+   `ultimate` inside one of my projects; don't keep it running as your background task, since your shell may kill
+   it and the page stops answering. It opens a window and prints its URL (the first free port from 4747, so not
+   always 4747), where Get ready asks for a login and a model the first time.
+5. In a few sentences, using README "How work is organised", explain what I'll see: @ultimate in the first
    sidebar row, the command palette, and branches doing the work. Then suggest a first prompt, such as "Walk me through how you
    work" or a small real task in my project.
 
@@ -83,7 +131,7 @@ screenshot and browser tools need a Chromium: `/usr/bin/chromium`, Google Chrome
 
 ```bash
 pnpm install
-pnpm link --global  # once, in this clone, to get the `ultimate` command (`pnpm setup` first if pnpm's global bin is not on PATH)
+pnpm add -g "$PWD"  # once, in this clone, to get the `ultimate` command (`pnpm setup` first if pnpm's global bin is not on PATH)
 pnpm start          # Ultimate on its own repository; opens http://127.0.0.1:4747
 cd ~/Projects/app && ultimate  # or Ultimate on one of your projects
 ```
@@ -112,13 +160,17 @@ bringing into your copy, changing nothing without your yes. See what's new, pull
 
 ### Recommended models
 
-We recommend running @ultimate on Claude Code Opus 5.5 (`claude-code/claude-opus-5-5`), and ideally the
-coordinators too; the other agents are your choice. Coordinators inherit @ultimate's model unless their definition
-names a family or a model, so choosing Opus 5.5 for @ultimate covers both (this repository puts its coordinator on the
-`lead` family, set to Opus 5.5 with high thinking in `.ultimate/settings.json`). To set it up, install the CLI (`npm install -g @anthropic-ai/claude-code`), run
-`claude auth login`, then pick the model in the model picker; ⌘K → **Claude Code setup…** shows the login status. The
+We recommend running @ultimate and the coordinators on Claude Code Opus 5.5 (`claude-code/claude-opus-5-5`); the
+other agents are your choice. Both run on the default family, and the model you choose on Get ready becomes that
+family's model with thinking high, so it is what @ultimate, new conversations and branches start on. Get ready
+pre-selects Opus 5.5 when Claude Code is logged in, otherwise `openai-codex/gpt-6-astra` with a ChatGPT login,
+otherwise the first model you are logged in for. Later, the model picker changes only the conversation it is opened
+in; the default family is changed in the Agents panel (⌘K → **Model families…**). (This repository puts its
+coordinator on the `lead` family, set to Opus 5.5 with high thinking in `.ultimate/settings.json`.) To set Claude Code
+up, install the CLI (`npm install -g @anthropic-ai/claude-code`) and run `claude auth login`; ⌘K → **Claude Code
+setup…** shows the login status. The
 [Claude Code provider](extensions/claude-code/README.md) is experimental: it depends on Claude Code's protocol and
-account limits, and subscription coverage is not guaranteed. This is a recommendation only; no default changes.
+account limits, and subscription coverage is not guaranteed.
 
 ### Terminal status
 
@@ -138,7 +190,8 @@ Supervisor changes require a **manual stop and restart with `pnpm start`**; a co
 
 `ultimate [dir] [--port N] [--no-open]` starts Ultimate for a project (default: the current directory) and opens it
 as its own chromeless window in a Chrome-family browser (`http://ultimate.localhost:<port>`), or a tab when there is
-none. Running it again for a running project opens another window instead. Ultimate's own source stays in the clone;
+none. On macOS, when that origin is installed as a Chrome app, the window opens as that app, with its own Dock and ⌘-Tab
+entry. Running it again for a running project opens another window instead. Ultimate's own source stays in the clone;
 the tools and the conversation work in your project.
 
 - **`.ultimate/` in your project** tailors it: `extensions/`, `agents/`, `skills/`, and an optional `settings.json`
@@ -149,7 +202,7 @@ the tools and the conversation work in your project.
   All project homes are in one central place, `~/.ultimate/projects/`; Ultimate can list other projects and their
   conversations with `ultimate.projects()` in codemode, including their URL when running.
 - **Actions** let an extension's UI call its server code: `export const actions = { … }` in `server.ts`, then
-  `useAction(ref, args)` in `web.tsx`, with a typed `actionRef` from `@/sdk`. See [extensions/README.md](extensions/README.md).
+  `useAction(ref, args)` in `web.solid.tsx`, with a typed `actionRef` from `@/sdk/solid`. See [actions](docs/extensions/actions.md).
 
 ### One Ultimate or many
 
@@ -166,8 +219,8 @@ The building blocks that make it possible:
   `{ "<machine>": { "<project>": "<url>" } }` ([Discovery and settings](docs/settings.md)).
 - **Reading:** codemode's `ultimate.conversations`, `entries`, `search`, `trace` and `doc` take `{ project }` and
   read another running instance read-only ([Codemode](extensions/codemode/README.md#other-projects)).
-- **Messaging:** `ultimate.tell({ project, text })` messages another project's @ultimate, and its answer comes back
-  as a reply ([Messages](extensions/messages/README.md#other-projects-ultimates)).
+- **Messaging:** `tools.tell({ project, text })` sends another project's @ultimate a one-way message; it answers,
+  if it does, with a `tell` of its own ([Messages](extensions/messages/README.md#other-projects-ultimates)).
 - **Watching:** the `status` action reports an instance's health, failures and extensions in one cheap call
   ([Status](extensions/status/README.md)).
 - **Reaching other machines:** the [Tailscale](extensions/tailscale/README.md) extension serves each instance on
@@ -195,7 +248,7 @@ stays docked on every surface, and the choice is durable: reloads, other tabs, a
 - "Build a surface for …" — a whole app with its UI, server actions, and the agent docked beside it; switch to it while
   it is being built.
 - "Build a small extension that …" — it reads [extensions/README.md](extensions/README.md), writes
-  `<project>/.ultimate/extensions/<name>/web.tsx`, and the UI switches to it in front of you.
+  `<project>/.ultimate/extensions/<name>/web.solid.tsx`, and the UI switches to it in front of you.
 - "Take a screenshot of yourself and tell me what looks off" — it can see and drive its own UI.
 - "Delegate to a worker: …" — subagents run as their own conversations (Agents tab, `open #id`).
 - "Use codemode to check which of your extensions failed to load" — one sandboxed script over its own runtime.
@@ -209,7 +262,7 @@ stays docked on every surface, and the choice is durable: reloads, other tabs, a
 ## How it is put together
 
 [AGENTS.md](AGENTS.md) is Ultimate's guide to itself: which path holds what, how each layer reloads, and the
-conventions. Everything that is not core plumbing is an extension folder with a `server.ts` (agent) and/or `web.tsx`
+conventions. Everything that is not core plumbing is an extension folder with a `server.ts` (agent) and/or `web.solid.tsx`
 (UI) facet; [extensions/README.md](extensions/README.md) is the guide to writing them.
 
 ## Develop
@@ -219,6 +272,7 @@ pnpm dev                          # the server alone, without the supervisor
 pnpm check                        # format, lint, types
 pnpm test                         # fast in-process tests on scripted model responses
 pnpm test:e2e                     # tests that spawn real supervisors and instances
+pnpm test extensions/<name>/      # one extension's tests (they live in its test/ folder)
 ```
 
 ## License

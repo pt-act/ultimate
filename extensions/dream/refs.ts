@@ -1,4 +1,6 @@
 /** Dream in the browser: the prepared next chapter, the sleep into it and the chapters. Browser-safe. */
+import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
+import type { Seed } from './types.shared.ts'
 import { actionRef, docRef } from '../../shared/extension-api.ts'
 
 /**
@@ -22,38 +24,79 @@ export type Sleep = {
  * prepares then), `dismissed` when they chose to stay in this chapter.
  */
 export type Dream = {
-  branch: number
-  requested: number
+  branch: ConversationId
+  requested: EntryId
   at: number
   asked?: number
   dismissed?: true
 }
 
 /**
- * `{ prepared?, sleep?, dream? }` on conversation 1: the next chapter @ultimate prepared, the sleep into it, and the
- * latest dream.
+ * A built-in's fire asking the user whether to dream now, open until they start, skip, or a dream branch starts:
+ * `automation` that fired; `handoff` @ultimate parked for it at `parked`; `snooze` hides it until `until` or, with
+ * `idle`, while any conversation is busy.
  */
-export const DreamDoc = docRef<{ prepared?: Prepared; sleep?: Sleep; dream?: Dream }>('dream.next')
+export type Ask = {
+  at: number
+  automation: NonNullable<RequestedEntry['automation']>
+  handoff?: string
+  parked?: number
+  snooze?: { until: number } | { idle: true }
+}
 
 /**
- * A `dream.requested` entry in @ultimate's conversation: who asked for the dream, the user's Dream button or a
- * built-in automation (`pause`: how long the user had been away, ms).
+ * `{ prepared?, sleep?, dream?, ask? }` on conversation 1: the next chapter @ultimate prepared, the sleep into it, the
+ * latest dream, and the open ask to dream.
  */
-export type RequestedEntry = { automation?: { id: string; name: string; pause?: number } }
+export const DreamDoc = docRef<{ prepared?: Prepared; sleep?: Sleep; dream?: Dream; ask?: Ask }>(
+  'dream.next',
+)
 
-/** No arguments: ask @ultimate to dream now. User-only. */
+/**
+ * A `dream.requested` entry in @ultimate's conversation: the dream was started, by the user's Dream button or Start on
+ * the ask of a built-in `automation` (`pause`: how long the user had been away, ms); `agent` when @ultimate pressed
+ * Start in the user's place. A `dream.asked` entry carries the same `automation` when its fire opened the ask.
+ */
+export type RequestedEntry = {
+  automation?: { id: string; name: string; pause?: number }
+  agent?: true
+}
+
+/** The new chapter's first card, including what was carried over. */
+export type ChapterEntry = {
+  from: { name: string; number: number }
+  number: number
+  name: string
+  learned?: string[]
+  carried?: Seed['counts']
+}
+
+/**
+ * No arguments: ask @ultimate to dream now, with the open ask's parked handoff when there is one, and close the ask.
+ * @ultimate may call it only in the user's place during a hands-off goal.
+ */
 export const StartAction = actionRef<null, { requested: true }>('dream', 'start')
+/** `{ handoff }`: @ultimate parks its handoff on the open ask, for Start to launch. */
+export const ParkAction = actionRef<{ handoff: string }, { parked: number }>('dream', 'park')
+/** `{ until }` (epoch ms) or `{ idle: true }`: hide the open ask until then, or while anything runs. User-only. */
+export const LaterAction = actionRef<{ until: number } | { idle: true }, Ask['snooze']>(
+  'dream',
+  'later',
+)
+/** No arguments: close the open ask without dreaming. User-only. */
+export const SkipAction = actionRef<null, { skipped: true }>('dream', 'skip')
 /** No arguments: the user pressed Fall asleep after the dream; @ultimate is asked to prepare the chapter. User-only. */
 export const ReadyAction = actionRef<null, { asked: number }>('dream', 'ready')
 /** No arguments: the user stays in this chapter; the dream's Fall asleep cue goes. User-only. */
 export const DismissAction = actionRef<null, { dismissed: true }>('dream', 'dismiss')
 /**
  * `{ chapter, learned, handoff }`: @ultimate prepares the next chapter and puts the Fall asleep card up; a second call
- * replaces it.
+ * replaces it. `unmentioned` lists the open conversations and question askers the handoff does not name as `#id`;
+ * `uncarried`, the enabled automations of this chapter the seed will not recreate by itself (each becomes a to-do).
  */
 export const PrepareAction = actionRef<
   { chapter: string; learned: string[]; handoff: string },
-  Prepared
+  Prepared & { unmentioned: string[]; uncarried: string[] }
 >('dream', 'prepare')
 /** `{ name? }` → progress: seed, back up and restart into the prepared chapter. User-only. */
 export const AsleepAction = actionRef<{ name?: string }, { sleep: Sleep }>('dream', 'asleep')
@@ -76,12 +119,12 @@ export type ToolStats = {
   calls: number
   tools: { name: string; calls: number; failed: number; avgMs: number }[]
   unused: string[]
-  /** The most frequent errors, each with its two newest calls: `#<conversation>/<entry>` and the start of its args. */
+  /** The most frequent errors, each with its two newest calls as `#<conversation>/<entry>`. */
   errors: {
     name: string
     error: string
     count: number
-    examples: { at: string; args: string }[]
+    examples: { at: string }[]
   }[]
 }
 /** No arguments → tool statistics from `trace.sqlite`, no model involved. */

@@ -1,13 +1,16 @@
+import type { ConversationId, TaskId } from '@earendil-works/pi-durable'
 import { mkdir, readFile, writeFile, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { fauxServer, post, temp, until } from './helpers.ts'
-import { projectHome, projects, conversationIndex } from '../server/project.ts'
+import { attach, fauxServer, post, prepareFauxServer, temp, until } from './helpers.ts'
+import { projects, conversationIndex } from '../server/project.ts'
+import { projectHome } from '../lib/project-paths.ts'
 import { context } from '../server/harness.ts'
 
 const servers: Awaited<ReturnType<typeof fauxServer>>[] = []
 afterEach(async () => {
-  for (const server of servers.splice(0)) await server.close()
+  // In parallel, like the other server tests: two closes in a row overran the 5 s hook under load.
+  await Promise.all(servers.splice(0).map((server) => server.close()))
 })
 
 it('keeps stores local while exposing projects, conversations and live URLs through the host', async () => {
@@ -19,7 +22,10 @@ it('keeps stores local while exposing projects, conversations and live URLs thro
     // This test observes input-derived titles, not the background summary model.
     await writeFile(
       join(root, '.ultimate/settings.json'),
-      JSON.stringify({ summaryModel: 'unavailable/test' }),
+      JSON.stringify({
+        summaryModel: 'unavailable/test',
+        ...(root === bRoot ? { name: ' My App ' } : {}),
+      }),
     )
   }
   const launch = async (projectRoot: string) => {
@@ -84,9 +90,12 @@ it('keeps stores local while exposing projects, conversations and live URLs thro
         conversations,
         running: { pid: process.pid, url: a.url },
       }),
-      expect.objectContaining({ root: bRoot, current: true }),
+      expect.objectContaining({ root: bRoot, name: 'My App', current: true }),
     ]),
   )
+  const connection = await attach(b)
+  expect(connection.system().project.name).toBe('My App')
+  await connection.close()
   expect(b.api.conversations().some((item) => item.title === 'A titled conversation')).toBe(false)
 })
 
@@ -108,9 +117,9 @@ it('lists unknown homes and ignores dead locks; skips unchanged index writes and
   ])
   const index = conversationIndex(home)
   const summaries = [
-    { id: 1, cwd: '/a', busy: false },
-    { id: 2, cwd: '/a', busy: false, parentConversationId: 1 },
-    { id: 3, cwd: '/a', busy: false, ownerTaskId: 1 },
+    { id: 1 as ConversationId, cwd: '/a', busy: false },
+    { id: 2 as ConversationId, cwd: '/a', busy: false, parentConversationId: 1 as ConversationId },
+    { id: 3 as ConversationId, cwd: '/a', busy: false, ownerTaskId: 1 as TaskId },
   ]
   index.update(summaries)
   await index.flush()
@@ -120,4 +129,28 @@ it('lists unknown homes and ignores dead locks; skips unchanged index writes and
   index.update(summaries.map((item) => ({ ...item, busy: true })))
   await index.flush()
   expect((await stat(path)).mtimeMs).toBe(before)
+})
+
+it('leaves the project registration of a running owner alone when a second process is refused its home', async () => {
+  const userHome = await temp('ultimate-project-owner-')
+  const home = join(userHome, 'shared-home')
+  const aRoot = join(userHome, 'a')
+  const bRoot = join(userHome, 'b')
+  for (const root of [aRoot, bRoot]) await mkdir(root, { recursive: true })
+  servers.push(await fauxServer({ ultimateRoot: resolve('.'), projectRoot: aRoot, userHome, home }))
+  const intruder = await prepareFauxServer({
+    ultimateRoot: resolve('.'),
+    projectRoot: bRoot,
+    userHome,
+    home,
+  })
+  try {
+    await expect(intruder.go()).rejects.toThrow('already owns this storage')
+  } finally {
+    await intruder.vite.watcher.close()
+    await intruder.close()
+  }
+  expect(JSON.parse(await readFile(join(home, 'project.json'), 'utf8'))).toMatchObject({
+    root: aRoot,
+  })
 })

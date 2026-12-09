@@ -1,95 +1,53 @@
 diff --git a/src/claude-cli.ts b/src/claude-cli.ts
-index 6c0595e212349b18f3d980cd2de5ea07e8b5ab65..84ea5dde00f9fa72c9c29d294325e25a8bba6c62 100644
+index b883a3fd7d9d28f7f7d106801e6f961e6bcf96ee..f7cf9e41a5ba0be61e33bd5a2babf8bbe0825d32 100644
 --- a/src/claude-cli.ts
 +++ b/src/claude-cli.ts
-@@ -19,7 +19,7 @@ import type {
-   NativeResult,
-   NativeUsage,
- } from "./native-types.ts";
--import { TOOL_PREFIX, type NativeSystemInjection, type ToolManifestEntry } from "./transcript.ts";
-+import type { NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
- 
- export const INSTALL_HINT =
-   "Claude Code is not installed. Install it with `npm install -g @anthropic-ai/claude-code` " +
-@@ -31,6 +31,8 @@ export interface ClaudeStatus {
-   loggedIn: boolean;
-   /** True when Claude Code reports a Claude Pro/Max-style subscription login. */
-   subscription: boolean;
-+  /** True when Claude Code gave no answer (a timeout, a crash, unreadable output): `loggedIn` says nothing then. */
-+  unknown?: boolean;
-   authMethod?: string;
-   plan?: string;
-   detail?: string;
-@@ -45,7 +47,6 @@ export interface RunClaudeInput {
-   systemPrompt: string;
-   manifest: ToolManifestEntry[];
-   extraBody: Record<string, unknown>;
--  toolNames: Set<string>;
-   signal?: AbortSignal;
-   timeoutMs?: number;
-   env?: Record<string, string | undefined>;
-@@ -158,26 +159,36 @@ export async function getClaudeStatus(
-   const env = withConfigDirectory(envInput);
-   const command = await resolveClaudeExecutable(env);
-   if (!command) return { available: false, loggedIn: false, subscription: false, detail: INSTALL_HINT };
-+  // Only a parsed answer says whether Claude Code is logged in. A timeout, a crash or unreadable output says nothing:
-+  // it is `unknown`, never "logged out".
-+  let result: { code: number; stdout: string; stderr: string };
-   try {
--    const result = await captureProcess(command, ["auth", "status"], env, signal);
--    const payload = result.stdout.trim().startsWith("{")
--      ? (JSON.parse(result.stdout) as { loggedIn?: unknown; authMethod?: unknown; subscriptionType?: unknown })
--      : {};
--    const loggedIn = payload.loggedIn === true;
--    const plan = typeof payload.subscriptionType === "string" ? payload.subscriptionType : undefined;
--    return {
--      available: true,
--      loggedIn,
--      subscription: loggedIn && !!plan,
--      command,
--      authMethod: typeof payload.authMethod === "string" ? payload.authMethod : undefined,
--      plan,
--      detail: loggedIn ? undefined : LOGIN_HINT,
--    };
-+    result = await captureProcess(command, ["auth", "status"], env, signal);
-   } catch (error) {
-     if (signal?.aborted) throw error;
--    return { available: true, loggedIn: false, subscription: false, command, detail: LOGIN_HINT };
-+    return { available: true, loggedIn: false, subscription: false, unknown: true, command, detail: String(error) };
-+  }
-+  let payload: { loggedIn?: unknown; authMethod?: unknown; subscriptionType?: unknown } | undefined;
-+  try {
-+    payload = JSON.parse(result.stdout) as typeof payload;
-+  } catch {
-+    payload = undefined;
+@@ -1,4 +1,5 @@
+ import { createHash, randomUUID } from "node:crypto";
++import { once } from "node:events";
+ import { constants as fsConstants, existsSync } from "node:fs";
+ import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+@@ -242,22 +243,24 @@ export async function getClaudeStatus(
    }
+ 
+   const payload = statusPayload(result.stdout);
+-  if (!payload) {
++  // Only a boolean loggedIn says whether Claude Code is logged in; `{}` says nothing.
 +  if (typeof payload?.loggedIn !== "boolean") {
-+    const detail = `claude auth status gave no status (exit ${result.code}): ${result.stderr.trim().slice(0, 300)}`;
-+    return { available: true, loggedIn: false, subscription: false, unknown: true, command, detail };
-+  }
+     // A launch or CLI failure must not masquerade as a logged-out account.
+-    const output = outputTail(result.stdout) || outputTail(result.stderr) || "(no output)";
++    // stdout may hold the account's email: report stderr only.
++    const output = outputTail(result.stderr) || "(no output)";
+     return {
+       available: true,
+       loggedIn: false,
+       subscription: false,
+       command,
+       diagnostic: true,
+-      detail: `Claude Code status check failed (exit ${result.code}): unexpected auth status output: ${output}`,
++      detail: `Claude Code status check failed (exit ${result.code}): unparsable auth status (stderr: ${output})`,
+     };
+   }
+ 
+   // Claude Code reports a logout as JSON with `loggedIn: false`, sometimes with
+   // a non-zero exit code. Only a JSON payload is authoritative for login state.
+-  const loggedIn = payload.loggedIn === true;
 +  const loggedIn = payload.loggedIn;
-+  const plan = typeof payload.subscriptionType === "string" ? payload.subscriptionType : undefined;
-+  return {
-+    available: true,
-+    loggedIn,
-+    subscription: loggedIn && !!plan,
-+    command,
-+    authMethod: typeof payload.authMethod === "string" ? payload.authMethod : undefined,
-+    plan,
-+    detail: loggedIn ? undefined : LOGIN_HINT,
-+  };
- }
+   const plan = typeof payload.subscriptionType === "string" ? payload.subscriptionType : undefined;
+   return {
+     available: true,
+@@ -368,6 +371,9 @@ export async function discoverClaudeModels(
+   }, timeoutMs);
  
- const READY_STATUS_TTL_MS = 60_000;
-@@ -199,6 +210,7 @@ async function readyClaudeCommand(
- 
-   const status = await getClaudeStatus(env, signal);
-   if (!status.available || !status.command) throw new Error(INSTALL_HINT);
-+  if (status.unknown) throw new Error(status.detail ?? "Claude Code status unknown");
-   if (!status.loggedIn) {
-     readyStatusCache.delete(key);
-     throw new Error(LOGIN_HINT);
-@@ -316,6 +328,13 @@ export async function discoverClaudeModels(
+   const requestId = `pi-models-${Date.now()}`;
++  // A probe that exits before taking its input fails these writes with EPIPE; its exit code reports the failure, and an
++  // unheard stream error would crash the host instead (Ultimate #547832, test/e2e/claude-code.test.ts).
++  child.stdin?.on("error", () => {});
+   child.stdin?.write(
+     `${JSON.stringify({ type: "control_request", request_id: requestId, request: { subtype: "initialize" } })}\n`,
+   );
+@@ -412,6 +418,13 @@ export async function discoverClaudeModels(
    }
  }
  
@@ -100,16 +58,31 @@ index 6c0595e212349b18f3d980cd2de5ea07e8b5ab65..84ea5dde00f9fa72c9c29d294325e25a
 +  launch = start;
 +}
 +
- function spawnCommand(
-   command: string,
+ // cmd.exe reparses the whole `/c` string, so tokens need cmd-level escaping in
+ // addition to the quoting the receiving program's own command line parser
+ // (CommandLineToArgvW) expects. The token rules below follow https://qntm.org/cmd.
+@@ -452,7 +465,7 @@ function spawnPowerShellScript(
+     "if (-not $ok) { exit 1 }",
+   ].join("; ");
+   const encoded = Buffer.from(script, "utf16le").toString("base64");
+-  return spawn(
++  return launch(
+     shell,
+     ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+     options,
+@@ -469,28 +482,36 @@ export function spawnCommand(
    args: string[],
-@@ -324,23 +343,31 @@ function spawnCommand(
-   if (process.platform === "win32" && /\.(?:cmd|bat)$/iu.test(command)) {
-     const comspec = options?.env?.COMSPEC || process.env.COMSPEC || "cmd.exe";
-     const quote = (value: string) => `"${value.replace(/"/gu, '""')}"`;
--    return spawn(comspec, ["/d", "/s", "/c", [quote(command), ...args.map(quote)].join(" ")], options);
-+    return launch(comspec, ["/d", "/s", "/c", [quote(command), ...args.map(quote)].join(" ")], options);
+   options: Parameters<typeof spawn>[2],
+ ): ChildProcess {
+-  if (process.platform !== "win32") return spawn(command, args, options);
++  if (process.platform !== "win32") return launch(command, args, options);
+   if (/\.(?:cmd|bat)$/iu.test(command)) {
+     const comspec = envValue(options?.env ?? {}, "COMSPEC") || process.env.COMSPEC || "cmd.exe";
+     const line = `"${[escapeCmdCommand(command), ...args.map(escapeCmdArgument)].join(" ")}"`;
+-    return spawn(comspec, ["/d", "/s", "/c", line], { ...options, windowsVerbatimArguments: true });
++    return launch(comspec, ["/d", "/s", "/c", line], { ...options, windowsVerbatimArguments: true });
    }
+   if (/\.ps1$/iu.test(command)) return spawnPowerShellScript(command, args, options);
 -  return spawn(command, args, options);
 +  return launch(command, args, options);
  }
@@ -141,7 +114,58 @@ index 6c0595e212349b18f3d980cd2de5ea07e8b5ab65..84ea5dde00f9fa72c9c29d294325e25a
    if (process.platform === "win32") {
      const killer = spawn("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
        stdio: "ignore",
-@@ -544,15 +571,23 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
+@@ -500,6 +521,11 @@ export function killProcessTree(child: ChildProcess): void {
+     return;
+   }
+   try {
++    // Only an integer above 1 names a process group: kill(-1) signals every
++    // process of the user and kill(-0) the caller's own group. Any other pid
++    // ends the child alone, below (Ultimate #562356: a test's fake child with
++    // pid 1 ended a desktop session here).
++    if (!Number.isSafeInteger(child.pid) || child.pid <= 1) throw new Error(`Not a process group: ${child.pid}`);
+     process.kill(-child.pid, "SIGKILL");
+   } catch {
+     try {
+@@ -590,7 +616,8 @@ function processEnvironment(
+     CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+     // Claude Code would add these as reminders to user messages and tool
+     // results. The relay also strips anything else it adds there.
+-    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
++    // Ultimate opts back in with an explicit "0" (extensions/claude-code).
++    CLAUDE_CODE_DISABLE_AUTO_MEMORY: env.CLAUDE_CODE_DISABLE_AUTO_MEMORY === "0" ? "0" : "1",
+     CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+     CLAUDE_CODE_MAX_RETRIES: "0",
+     DISABLE_AUTO_COMPACT: "1",
+@@ -599,9 +626,13 @@ function processEnvironment(
+     DISABLE_ERROR_REPORTING: "1",
+   });
+   // These flags also disable the feature flags that unlock Claude Code's served
+-  // model catalog. Discovery inherits the user's choices instead of forcing them;
+-  // conversation workers remain isolated from nonessential traffic.
+-  if (purpose === "request") {
++  // model catalog, so discovery runs without them, inherited ones included
++  // (Fable 5.2 on 2.1.321); conversation workers remain isolated from
++  // nonessential traffic.
++  if (purpose === "discovery") {
++    delete env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
++    delete env.DISABLE_TELEMETRY;
++  } else {
+     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+     env.DISABLE_TELEMETRY = "1";
+   }
+@@ -614,10 +645,7 @@ async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<stri
+   if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
+   const uuid = randomUUID();
+   if (!child.stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
+-    await new Promise<void>((resolve, reject) => {
+-      child.stdin!.once("drain", resolve);
+-      child.stdin!.once("error", reject);
+-    });
++    await once(child.stdin, "drain");
+   }
+   return uuid;
+ }
+@@ -713,15 +741,23 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
    const userIndexes = messages
      .map((message, index) => (message.role === "user" ? index : -1))
      .filter((index) => index >= 0);
@@ -172,56 +196,126 @@ index 6c0595e212349b18f3d980cd2de5ea07e8b5ab65..84ea5dde00f9fa72c9c29d294325e25a
    }
    const final = messages.at(-1);
    if (final) setCacheBreakpoint(final);
-@@ -642,6 +677,11 @@ export function rewriteInitialRequest(
+@@ -754,7 +790,7 @@ function isImageScaleNote(block: unknown): boolean {
+ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
+   const output: unknown[] = [];
+   let cursor = 0;
+-  for (const block of canonical) {
++  for (const [at, block] of canonical.entries()) {
+     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
+     const index = wire.findIndex(
+       (candidate, position) =>
+@@ -769,7 +805,10 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
+ 
+     if (block.type === "image") {
+       output.push(withoutCacheControl(native));
+-      if (isImageScaleNote(wire[cursor])) output.push(withoutCacheControl(wire[cursor++]));
++      // A tool's own dimension note after its image reads like Claude Code's; it stays for the canonical block it is.
++      const next = canonical[at + 1];
++      const ownNote = isBlock(next) && next.text === (wire[cursor] as ContentBlock | undefined)?.text;
++      if (isImageScaleNote(wire[cursor]) && !ownNote) output.push(withoutCacheControl(wire[cursor++]));
+     } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
+       output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
+     } else {
+@@ -859,7 +898,9 @@ export function rewriteInitialRequest(
    };
    let messages = payload.messages;
    const first = messages?.[0];
+-  if (first?.role !== "user" || !Array.isArray(first.content)) {
 +  // Replaying a history whose first message starts with "/", Claude Code sends
-+  // that message as a bare string without its reminder blocks.
-+  if (first?.role === "user" && typeof first.content === "string") {
-+    first.content = [{ type: "text", text: first.content }];
-+  }
-   if (first?.role !== "user" || !Array.isArray(first.content)) {
++  // that message as a bare string; restoreCanonicalUserContent rebuilds it.
++  if (first?.role !== "user" || (!Array.isArray(first.content) && typeof first.content !== "string")) {
      throw new Error("Claude Code request is missing its initial user message");
    }
-@@ -666,9 +706,11 @@ export function rewriteInitialRequest(
+   if (messages) restoreCanonicalUserContent(messages, frames);
+@@ -882,9 +923,11 @@ export function rewriteInitialRequest(
    if (nativeSystemInjections) {
      messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
      payload.messages = messages;
-+  }
-+  if (initialSystemMessages?.length || nativeSystemInjections) {
-     normalizeLeadingSystemCache(payload.system);
-+    setReplayCacheBreakpoints(messages!);
+-    normalizeLeadingSystemCache(payload.system);
    }
 -  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
++  if (initialSystemMessages?.length || nativeSystemInjections) {
++    normalizeLeadingSystemCache(payload.system);
++    setReplayCacheBreakpoints(messages!);
++  }
  
    return Buffer.from(JSON.stringify(payload));
  }
-@@ -726,6 +768,20 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
+@@ -942,6 +985,20 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
    };
  }
  
 +/**
-+ * Claude Code ended a turn without its full response. Without stderr this is a
-+ * transient stream ending, worded to match pi-ai's retryable "ended without"
-+ * pattern; with stderr, Claude Code's reason decides.
++ * Claude Code ended a turn without its full response and without an error of
++ * its own: a transient stream ending, worded to match pi-ai's retryable "ended
++ * without" pattern. Stderr is detail only. Claude Code also prints warnings
++ * there (2.1.319: `[claude-code:unrecognized_model]` once per process), so its
++ * presence says nothing about why the turn ended (Ultimate #562356).
 + */
 +export function incompleteResponseError(stderr: string): Error {
 +  const detail = stderr.trim();
 +  return new Error(
-+    detail
-+      ? `Incomplete Claude Code response: assistant, message_stop and one result required (${detail.slice(-500)})`
-+      : "Incomplete Claude Code response: stream ended without assistant, message_stop and one result",
++    `Incomplete Claude Code response: stream ended without assistant, message_stop and one result${detail ? ` (stderr: ${detail.slice(-500)})` : ""}`,
 +  );
 +}
 +
  class ClaudeProcess {
    busy = false;
    readonly createdAt = Date.now();
-@@ -976,11 +1032,7 @@ class ClaudeProcess {
-         message = assistants.at(-1);
-       }
+@@ -1034,6 +1091,7 @@ class ClaudeProcess {
+         windowsHide: true,
+         stdio: ["pipe", "pipe", "pipe"],
+       });
++      child.stdin?.on("error", () => {});
+       const queue = new AsyncQueue<NativeOutputEvent>();
+       const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+       const readTask = (async () => {
+@@ -1101,6 +1159,13 @@ class ClaudeProcess {
+       this.tipHash = undefined;
+       return false;
+     }
++    // An answer without visible text (thinking only) makes Claude Code 2.1.322
++    // add "[Your previous response had no visible output…]" to the next user
++    // message of its hidden history, which Pi's history lacks. Replay from Pi.
++    if (!message.content.some((block) => block.type === "text" && block.text.trim())) {
++      this.tipHash = undefined;
++      return false;
++    }
+     this.tipHash = frameHistoryHash([
+       ...input.frames,
+       { type: "assistant", message: { role: "assistant", content: message.content } },
+@@ -1124,9 +1189,17 @@ class ClaudeProcess {
+       if (event.type === "message_stop") sawMessageStop = true;
+       input.onEvent?.(event);
+     };
++    let rewriteFailure: string | undefined;
+     this.relay.beginTurn(
+       deliver,
+-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
++      (body) => {
++        try {
++          return rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections);
++        } catch (error) {
++          rewriteFailure = error instanceof Error ? error.message : String(error);
++          throw error;
++        }
++      },
+       input.betas,
+     );
  
+@@ -1181,6 +1254,7 @@ class ClaudeProcess {
+       }
+       await this.relay.settled();
+       input.signal?.throwIfAborted();
++      if (rewriteFailure) throw new Error(`Claude Code request rewrite failed: ${rewriteFailure}`);
+ 
+       let message: NativeMessage | undefined;
+       if (this.relay.used) {
+@@ -1214,11 +1288,7 @@ class ClaudeProcess {
+ 
+       // Native error assistants are not collected; report their text instead of "Incomplete".
+       if (!message && nativeError) throw new Error(`Claude Code API error: ${nativeError}`);
 -      if (!message || !sawMessageStop || !result) {
 -        throw new Error(
 -          `Incomplete Claude Code response: assistant, message_stop and one result required${this.stderr ? ` (${this.stderr.trim().slice(-500)})` : ""}`,
@@ -231,31 +325,47 @@ index 6c0595e212349b18f3d980cd2de5ea07e8b5ab65..84ea5dde00f9fa72c9c29d294325e25a
  
        const nativeFailureHandled = this.relay.denied > 0 || message.stop_reason === "refusal";
        if (nativeError && !nativeFailureHandled) throw new Error(`Claude Code API error: ${nativeError}`);
-@@ -990,13 +1042,6 @@ class ClaudeProcess {
-         throw new Error(`Claude Code request failed: ${result.subtype ?? "unknown result"}`);
-       }
+diff --git a/src/model-catalog.ts b/src/model-catalog.ts
+index 69e6a6e98b345c0be2412ec00355cb96aac8bb2e..a5c86ae6c2c9a80a8794591dc957c2f736e9b732 100644
+--- a/src/model-catalog.ts
++++ b/src/model-catalog.ts
+@@ -100,6 +100,14 @@ function fallbackModel(info: DiscoveredClaudeModel, id: string): ClaudeCodeModel
+   const thinkingLevelMap = supported?.length
+     ? (Object.fromEntries(supported.map((level) => [level, level])) as ClaudeCodeModel["thinkingLevelMap"])
+     : undefined;
++  // A model released after Pi's built-in list (Fable 5.2) takes the limits of its family's newest known model; Claude
++  // Code's discovery reports no window, and the 200k guess was wrong for Fable 5.2 (1M, 128k output per modelUsage).
++  const family = /^claude-[a-z]+-/u.exec(id)?.[0];
++  const sibling = family
++    ? Object.values(BUILTIN_ANTHROPIC_MODELS)
++        .filter((model) => model.id.startsWith(family))
++        .sort((a, b) => b.id.localeCompare(a.id, "en", { numeric: true }))[0]
++    : undefined;
+   return {
+     id,
+     name: `${info.displayName} (Claude Code)`,
+@@ -110,8 +118,8 @@ function fallbackModel(info: DiscoveredClaudeModel, id: string): ClaudeCodeModel
+     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+     input: ["text", "image"],
+     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+-    contextWindow: /\b1M context\b/iu.test(info.description) ? 1_000_000 : 200_000,
+-    maxTokens: 64_000,
++    contextWindow: /\b1M context\b/iu.test(info.description) ? 1_000_000 : (sibling?.contextWindow ?? 200_000),
++    maxTokens: sibling?.maxTokens ?? 64_000,
+   };
+ }
  
--      for (const block of message.content) {
--        if (block.type !== "tool_use") continue;
--        if (!block.name.startsWith(TOOL_PREFIX) || !input.toolNames.has(block.name.slice(TOOL_PREFIX.length))) {
--          throw new Error("Claude Code returned a tool outside Pi's current tool inventory");
--        }
--      }
--
-       const usage = message.usage ?? result.usage;
-       if (!usage || typeof usage.input_tokens !== "number" || typeof usage.output_tokens !== "number") {
-         throw new Error("Claude Code response did not include complete token usage");
 diff --git a/src/provider.ts b/src/provider.ts
-index e579496219793f8668e0c8b26dc38efc453fe3bb..50d13a1013f6056bdaa5a4bdefd527226d0eed53 100644
+index e15020da6ad2187d90590caf991511ca03483995..3196fc031440f2531e780e28641d66ef00993f98 100644
 --- a/src/provider.ts
 +++ b/src/provider.ts
 @@ -1,4 +1,4 @@
 -import { createProvider, type AuthContext, type ProviderEnv } from "@earendil-works/pi-ai";
 +import { createProvider, type AuthCheck, type AuthContext, type ProviderEnv } from "@earendil-works/pi-ai";
- import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT } from "./claude-cli.ts";
+ import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
  import { API_ID, CLAUDE_CODE_MODELS, modelFromDiscovery, PROVIDER_ID } from "./model-catalog.ts";
  import { streamClaudeCode } from "./stream.ts";
-@@ -20,6 +20,8 @@ async function providerEnvironment(ctx: AuthContext): Promise<ProviderEnv | unde
+@@ -25,6 +25,8 @@ async function providerEnvironment(ctx: AuthContext): Promise<ProviderEnv | unde
  // through auth hooks. Remember the latest values so model discovery and the
  // status command look at the same Claude Code installation as requests do.
  let lastProviderEnv: ProviderEnv | undefined;
@@ -264,7 +374,7 @@ index e579496219793f8668e0c8b26dc38efc453fe3bb..50d13a1013f6056bdaa5a4bdefd52722
  
  /** The environment used to locate and configure Claude Code. */
  export function claudeCodeEnv(): Record<string, string | undefined> {
-@@ -47,14 +49,27 @@ export function createClaudeCodeProvider() {
+@@ -52,14 +54,27 @@ export function createClaudeCodeProvider() {
          async check({ ctx, signal }) {
            const providerEnv = await providerEnvironment(ctx);
            lastProviderEnv = providerEnv;
@@ -272,10 +382,10 @@ index e579496219793f8668e0c8b26dc38efc453fe3bb..50d13a1013f6056bdaa5a4bdefd52722
            const status = await getClaudeStatus(claudeCodeEnv(), signal);
 +          // A status Claude Code did not give (a timeout or a crash under load) is no logout: a login it confirmed
 +          // before stands, so its models never vanish for one failed probe; without one the check fails as unknown.
-+          if (status.unknown) {
++          if (status.diagnostic) {
 +            const known = knownChecks.get(key);
 +            if (known) return known;
-+            throw new Error(status.detail ?? "Claude Code status unknown");
++            throw new Error(status.detail);
 +          }
            // Only report the provider as configured when Claude Code is
            // installed and logged in, so Pi hides its models otherwise.
@@ -298,7 +408,7 @@ index e579496219793f8668e0c8b26dc38efc453fe3bb..50d13a1013f6056bdaa5a4bdefd52722
          async resolve({ ctx, signal }) {
            signal.throwIfAborted();
 diff --git a/src/stream.ts b/src/stream.ts
-index b516241c794b5dd7054822921d445a2169c6b70e..00ccb6aa5ddec60e64ccc4d339942be8124567fb 100644
+index a80889e462a1e844b170199a516944458b1940b0..763d1d8940caa1b5ae6957d457decf7dcec9bb20 100644
 --- a/src/stream.ts
 +++ b/src/stream.ts
 @@ -6,6 +6,7 @@ import {
@@ -309,11 +419,14 @@ index b516241c794b5dd7054822921d445a2169c6b70e..00ccb6aa5ddec60e64ccc4d339942be8
    type AssistantMessage,
    type AssistantMessageEventStream,
    type Model,
-@@ -122,7 +123,17 @@ function comparableContent(content: AssistantMessage["content"]): unknown[] {
+@@ -122,10 +123,13 @@ function comparableContent(content: AssistantMessage["content"]): unknown[] {
    });
  }
  
--function nativeContent(content: NativeContentBlock[], toolNames: Set<string>): AssistantMessage["content"] {
+-// Claude can name a tool that Pi never declared. Pi's agent loop answers that
+-// with a "not found" tool result the model can recover from, so the name passes
+-// through rather than failing the turn.
+-function piToolName(nativeName: string): string {
 +/**
 + * Resolve a native tool name to Pi's. Claude Code runs without built-in tools and offers Pi's as
 + * `mcp__pi__<name>`, yet the model sometimes names one bare (`bash` for `mcp__pi__bash`). Both resolve to
@@ -321,38 +434,13 @@ index b516241c794b5dd7054822921d445a2169c6b70e..00ccb6aa5ddec60e64ccc4d339942be8
 + * the model recovers from, instead of ending the turn.
 + */
 +export function piToolName(nativeName: string): string {
-+  return nativeName.startsWith(TOOL_PREFIX) ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
-+}
-+
-+function nativeContent(content: NativeContentBlock[]): AssistantMessage["content"] {
-   const converted: AssistantMessage["content"] = [];
-   for (const block of content) {
-     if (block.type === "text") {
-@@ -141,9 +152,7 @@ function nativeContent(content: NativeContentBlock[], toolNames: Set<string>): A
-         redacted: true,
-       });
-     } else if (block.type === "tool_use") {
--      if (!block.name.startsWith(TOOL_PREFIX)) throw new Error(`Claude Code returned unexpected tool ${block.name}`);
--      const name = block.name.slice(TOOL_PREFIX.length);
--      if (!toolNames.has(name)) throw new Error(`Claude Code returned unavailable tool ${name}`);
-+      const name = piToolName(block.name);
-       converted.push({ type: "toolCall", id: block.id, name, arguments: block.input as never });
-     }
-   }
-@@ -158,7 +167,6 @@ class EventTranslator {
-     private readonly model: Model<any>,
-     private readonly output: AssistantMessage,
-     private readonly stream: AssistantMessageEventStream,
--    private readonly toolNames: Set<string>,
-   ) {}
+   return nativeName.startsWith(TOOL_PREFIX) ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
+ }
  
-   event(event: AnthropicStreamEvent): void {
-@@ -195,7 +203,11 @@ class EventTranslator {
-     initialUserPrefix?: unknown[],
+@@ -198,6 +202,10 @@ class EventTranslator {
      initialSystemMessages?: unknown[],
    ): void {
--    const authoritative = nativeContent(message.content, this.toolNames);
-+    const authoritative = nativeContent(message.content);
+     const authoritative = nativeContent(message.content);
 +    // Replay the call under the name the request offers, so the history never shows a bare name working.
 +    for (const block of message.content) {
 +      if (block.type === "tool_use") block.name = `${TOOL_PREFIX}${piToolName(block.name)}`;
@@ -360,18 +448,7 @@ index b516241c794b5dd7054822921d445a2169c6b70e..00ccb6aa5ddec60e64ccc4d339942be8
      if (!this.sawContentEvent) {
        this.emitComplete(authoritative);
      } else if (JSON.stringify(comparableContent(this.output.content)) !== JSON.stringify(comparableContent(authoritative))) {
-@@ -239,9 +251,7 @@ class EventTranslator {
-       } as IndexedThinking);
-       this.stream.push({ type: "thinking_start", contentIndex, partial: this.output });
-     } else if (native.type === "tool_use") {
--      if (!native.name.startsWith(TOOL_PREFIX)) throw new Error(`Claude Code returned unexpected tool ${native.name}`);
--      const name = native.name.slice(TOOL_PREFIX.length);
--      if (!this.toolNames.has(name)) throw new Error(`Claude Code returned unavailable tool ${name}`);
-+      const name = piToolName(native.name);
-       this.output.content.push({
-         type: "toolCall",
-         id: native.id,
-@@ -270,7 +280,8 @@ class EventTranslator {
+@@ -269,7 +277,8 @@ class EventTranslator {
        block.thinkingSignature = (block.thinkingSignature ?? "") + delta.signature;
      } else if (delta.type === "input_json_delta" && block.type === "toolCall") {
        block.partialJson += delta.partial_json;
@@ -381,25 +458,8 @@ index b516241c794b5dd7054822921d445a2169c6b70e..00ccb6aa5ddec60e64ccc4d339942be8
        this.stream.push({ type: "toolcall_delta", contentIndex, delta: delta.partial_json, partial: this.output });
      }
    }
-@@ -368,7 +379,7 @@ export function streamClaudeCode(
-         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
-         options,
-       );
--      const translator = new EventTranslator(model, output, stream, preparedTools.names);
-+      const translator = new EventTranslator(model, output, stream);
- 
-       stream.push({ type: "start", partial: output });
-       const response = await runClaudeRequest({
-@@ -378,7 +389,6 @@ export function streamClaudeCode(
-         systemPrompt,
-         manifest: preparedTools.manifest,
-         extraBody,
--        toolNames: preparedTools.names,
-         signal: options?.signal,
-         timeoutMs: options?.timeoutMs,
-         env: options?.env,
 diff --git a/src/transcript.ts b/src/transcript.ts
-index e0a824be43db62a92a0329ff7c63fc0f14f3af65..c87a148f71260f353bca9b0aa56a69978ecf60d9 100644
+index 8dd5f884633b118769b06edd73c24f0a19e1d9f0..4eed92c97aeba7ba0e6545d5f589adf87bdb1714 100644
 --- a/src/transcript.ts
 +++ b/src/transcript.ts
 @@ -1,7 +1,5 @@
@@ -410,12 +470,12 @@ index e0a824be43db62a92a0329ff7c63fc0f14f3af65..c87a148f71260f353bca9b0aa56a6997
    renderSystemMessageUpdate,
    type AssistantMessage,
    type ImageContent,
-@@ -12,12 +10,13 @@ import {
+@@ -13,12 +11,13 @@ import {
    type Tool,
    type ToolResultMessage,
  } from "@earendil-works/pi-ai";
 +import { createHash } from "node:crypto";
- import { supportsAdaptiveThinking } from "./model-catalog.ts";
+ import { supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
  import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
  
  export const TOOL_PREFIX = "mcp__pi__";
@@ -425,45 +485,51 @@ index e0a824be43db62a92a0329ff7c63fc0f14f3af65..c87a148f71260f353bca9b0aa56a6997
  
  const DEFERRED_TOOL_PLACEHOLDER = {
    name: "__pi_deferred_placeholder__",
-@@ -50,6 +49,19 @@ interface AssistantProjection {
-   toolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }>;
- }
- 
-+const VALID_TOOL_ID = /^[a-zA-Z0-9_-]{1,64}$/;
-+
-+/**
-+ * Anthropic accepts tool ids matching ^[a-zA-Z0-9_-]+$, at most 64 characters; other providers' ids (OpenAI
-+ * Responses `call_…|fc_…`) do not. A pure function of the id, so a call and its result always agree and replays
-+ * stay stable; the hash suffix keeps distinct ids distinct.
-+ */
-+export function anthropicToolId(id: string): string {
-+  if (VALID_TOOL_ID.test(id)) return id;
-+  const hash = createHash("sha256").update(id).digest("hex").slice(0, 16);
-+  return `${id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 47)}_${hash}`;
-+}
-+
- function sanitizeSurrogates(text: string): string {
+@@ -54,8 +53,14 @@ function sanitizeSurrogates(text: string): string {
    return text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
  }
-@@ -151,7 +163,7 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
-     } else if (block.type === "toolCall") {
-       blocks.push({
-         type: "tool_use",
--        id: block.id,
-+        id: anthropicToolId(block.id),
-         name: `${TOOL_PREFIX}${block.name}`,
-         input: clone(block.arguments) as Record<string, unknown>,
-       });
-@@ -198,7 +210,7 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
-       blocks = [
-         {
-           type: "tool_result",
--          tool_use_id: message.toolCallId,
-+          tool_use_id: anthropicToolId(message.toolCallId),
-           content: toolResultContent(message),
-           is_error: message.isError,
-         },
-@@ -292,28 +304,35 @@ export function prepareTools(tools: Tool[]): {
+ 
++/**
++ * Anthropic accepts ^[a-zA-Z0-9_-]{1,64}$. A pure function of the id, so a call and its result agree; the hash suffix
++ * keeps distinct ids distinct (`call_a|b` and `call_a_b`, or ids that differ past 64 characters).
++ */
+ function nativeToolUseId(id: string): string {
+-  return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
++  if (/^[a-zA-Z0-9_-]{1,64}$/u.test(id)) return id;
++  const hash = createHash("sha256").update(id).digest("hex").slice(0, 16);
++  return `${id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 47)}_${hash}`;
+ }
+ 
+ export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
+@@ -146,7 +151,7 @@ function userContent(content: string | (TextContent | ImageContent)[]): unknown[
+ 
+ function toolResultContent(message: ToolResultMessage): string | unknown[] {
+   const hasImages = message.content.some((block) => block.type === "image");
+-  if (!hasImages) {
++  if (!hasImages || message.isError) {
+     return sanitizeSurrogates(
+       message.content
+         .filter((block): block is TextContent => block.type === "text")
+@@ -186,7 +191,18 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
+   return blocks;
+ }
+ 
++const CLAUDE_CODE_EMPTY_ANSWER_PLACEHOLDER = "(no content)";
++
+ function assistantContent(message: AssistantMessage): NativeContentBlock[] {
++  const blocks = nativeAssistantContent(message);
++  const visible = blocks.filter((block) => block.type === "text" || block.type === "tool_use");
++  const placeholderOnly =
++    visible.length > 0 &&
++    visible.every((block) => block.type === "text" && block.text === CLAUDE_CODE_EMPTY_ANSWER_PLACEHOLDER);
++  return placeholderOnly ? [] : blocks;
++}
++
++function nativeAssistantContent(message: AssistantMessage): NativeContentBlock[] {
+   const carrier = replayCarrier(message);
+   if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
+     return clone(carrier.message.content);
+@@ -318,28 +334,35 @@ export function prepareTools(tools: Tool[]): {
    return { manifest, nativeTools, names };
  }
  
@@ -505,7 +571,7 @@ index e0a824be43db62a92a0329ff7c63fc0f14f3af65..c87a148f71260f353bca9b0aa56a6997
   */
  export function prepareNativeTranscript(
    messages: Message[],
-@@ -321,19 +340,10 @@ export function prepareNativeTranscript(
+@@ -347,19 +370,10 @@ export function prepareNativeTranscript(
  ): NativeTranscriptPlan | undefined {
    const initial = getInitialSystemMessage(messages);
    const initialTools = initial?.toolsAdded ?? [];
@@ -527,7 +593,7 @@ index e0a824be43db62a92a0329ff7c63fc0f14f3af65..c87a148f71260f353bca9b0aa56a6997
  
    const systemInjections: NativeSystemInjection[] = [];
    let pending: Array<Array<Record<string, unknown>>> = [];
-@@ -356,7 +366,7 @@ export function prepareNativeTranscript(
+@@ -382,7 +396,7 @@ export function prepareNativeTranscript(
    flush(null);
  
    return {
@@ -537,15 +603,77 @@ index e0a824be43db62a92a0329ff7c63fc0f14f3af65..c87a148f71260f353bca9b0aa56a6997
    };
  }
 diff --git a/src/turn-relay.ts b/src/turn-relay.ts
-index 08ec86e5df1baac866a1cd97cea4dc94a523fbd7..b3aa4007e5154b2d9cd21e8d2ad8fbc622f919c8 100644
+index 17d5e02e01e0bc3220a6571c541bc2d39b00123d..5f8529edbaa49935c228aa0a9f5f8b0b061ddfb8 100644
 --- a/src/turn-relay.ts
 +++ b/src/turn-relay.ts
-@@ -323,7 +323,7 @@ export class TurnRelay {
-       if (this.status === 200) this.capture.finish();
-       response.end();
-     } catch (error) {
--      this.failure = error instanceof Error ? error.name : "UnknownError";
-+      this.failure = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-       if (!response.headersSent) response.writeHead(this.cancelled ? 499 : 502).end();
-       else response.destroy();
-     } finally {
+@@ -127,7 +127,18 @@ export function describeFailure(error: unknown): string {
+   return text;
+ }
+ 
++const TRANSPORT_ERROR_CODES = new Set(["ECONNRESET", "EPIPE", "ETIMEDOUT"]);
++
++/** A socket or TLS failure (a corrupted record on a flaky network path), as opposed to an answer from the server. */
++function isTransportError(error: unknown): boolean {
++  const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
++  return TRANSPORT_ERROR_CODES.has(code) || code.startsWith("ERR_SSL_") || /socket hang up|SSL routines/u.test(String(error));
++}
++
+ export class TurnRelay {
++  /** Backoff before each retry of a request that failed in transport before any response byte reached Claude Code. */
++  static transportRetryDelaysMs = [250, 1_000, 2_000];
++
+   capture: AnthropicCapture;
+   used = false;
+   denied = 0;
+@@ -303,22 +314,35 @@ export class TurnRelay {
+ 
+       const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
+       const transport = this.upstream.protocol === "https:" ? https : http;
+-      upstreamRequest = transport.request({
+-        protocol: this.upstream.protocol,
+-        hostname: this.upstream.hostname,
+-        port: this.upstream.port || undefined,
+-        method: "POST",
+-        path: `${pathPrefix}/v1/messages${requestUrl.search}`,
+-        headers,
+-        timeout: this.timeoutMs,
+-      });
+-      this.sockets.add(upstreamRequest);
+-
+-      const upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
+-        upstreamRequest!.once("response", resolve);
+-        upstreamRequest!.once("error", reject);
+-        upstreamRequest!.end(body);
+-      });
++      let upstreamResponse: http.IncomingMessage;
++      for (let attempt = 0; ; attempt += 1) {
++        upstreamRequest = transport.request({
++          protocol: this.upstream.protocol,
++          hostname: this.upstream.hostname,
++          port: this.upstream.port || undefined,
++          method: "POST",
++          path: `${pathPrefix}/v1/messages${requestUrl.search}`,
++          headers,
++          timeout: this.timeoutMs,
++        });
++        this.sockets.add(upstreamRequest);
++        try {
++          upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
++            upstreamRequest!.once("response", resolve);
++            upstreamRequest!.once("error", reject);
++            upstreamRequest!.end(body);
++          });
++          break;
++        } catch (error) {
++          // Nothing has reached Claude Code yet, so the same body can go again; an HTTP status never lands here.
++          const delay = TurnRelay.transportRetryDelaysMs[attempt];
++          if (this.cancelled || delay === undefined || !isTransportError(error)) throw error;
++          this.sockets.delete(upstreamRequest);
++          upstreamRequest.destroy();
++          await new Promise((resolve) => setTimeout(resolve, delay));
++          if (this.cancelled) throw error;
++        }
++      }
+       this.sockets.add(upstreamResponse);
+       this.status = upstreamResponse.statusCode;
+       this.requestId =

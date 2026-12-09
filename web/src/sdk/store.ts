@@ -1,12 +1,22 @@
+import { parseConversationId } from '../../../lib/ids.shared.ts'
+import type { JsonObject, TaskGraph, ConversationId } from '@earendil-works/pi-durable'
 import { applyImmutable } from '@earendil-works/chord/delta'
-import type { JsonValue } from '@earendil-works/chord'
-import type { JsonObject, TaskGraph } from '@earendil-works/pi-durable'
+import { deadline, nextTurn, retryAfter } from '../../../lib/timers.shared.ts'
+import { keepLast } from '../../../lib/errors.shared.ts'
+import type { Cancel } from '../../../lib/timers.shared.ts'
+import type { JsonValue } from '@earendil-works/chord/json'
+import { HEARTBEAT_MS, MAX_SUBSCRIPTION_BATCH_BYTES } from '../../../shared/protocol.ts'
 import type {
   ConversationSummary,
   ModelsResponse,
+  PresentPage,
   Notice,
+  ReadPayload,
+  ReadSpec,
   ServerEvents,
   StreamedView,
+  SubscriptionsAnswer,
+  SubscriptionsRequest,
   SystemInfo,
 } from '../../../shared/protocol.ts'
 
@@ -16,24 +26,21 @@ export interface Connection {
   /** Epoch ms of the last status change. */
   since: number
 }
-/** Per-tab UI state; what should survive a reload lives in `uiState` (ui-state.ts). */
+
 export interface UiState {
   paletteOpen: boolean
   dialogs: Readonly<Record<string, boolean | undefined>>
   theme: 'dark' | 'light'
-  /** The surface on screen, which the host records as it renders: the shown one, or the next in line after it failed. */
   surface?: { id: string; title: string }
-  /**
-   * Whether the sidebar and the panel are open below desktop width, where they are this tab's own (viewport.ts), per
-   * viewport: folding a phone shows the conversation, unfolding it brings back what docked beside it.
-   */
   open?: Partial<Record<'phone' | 'tablet', { sidebar?: boolean; panels?: boolean }>>
 }
 type Docs = Readonly<Record<string, JsonObject | null>>
 export interface State {
   connection: Connection
   /** The conversation the stream should show; the server's root when absent. */
-  requested?: number
+  requested?: ConversationId
+  /** The last conversation id refused with a 404, retained until dismissed. */
+  missing?: ConversationId
   /** The shown conversation's replica: snapshot plus every applied ops batch. */
   view?: StreamedView
   /** `view` is what this tab showed of the requested conversation before; its stream's snapshot replaces it. */
@@ -46,6 +53,12 @@ export interface State {
   docsOf: Readonly<Record<number, Docs>>
   /** The root conversation's `ultimate.ui` document, once streamed; read it through `uiState`. */
   shared?: Readonly<Record<string, JsonValue>>
+  /** The Tailscale login this page's requests carry through Tailscale Serve; absent on loopback. */
+  login?: string
+  /** Whose view this tab shows, as an extension named it (`host.viewers`); absent for the shared view. */
+  viewer?: string
+  /** Every page announced as a person's tab (`present`), this one included; nothing is kept when the server restarts. */
+  pages: readonly PresentPage[]
   system?: SystemInfo
   conversations: readonly ConversationSummary[]
   tasks?: TaskGraph
@@ -54,25 +67,31 @@ export interface State {
   ui: UiState
 }
 
-/** The subset of `EventSource` the store uses, so tests can pass a fake. */
 export interface EventSourceLike {
   readonly readyState: number
   addEventListener(name: string, listener: (event: Event) => void): void
-  close(): void
+  close: () => void
 }
 export interface StoreOptions {
   eventSource?: (url: string) => EventSourceLike
   fetch?: typeof fetch
-  /** Delay before reopening a stream the server closed, or a subscription it refused. */
   retryMs?: number
-  /** Called when the requested conversation could not be opened and the stream fell back to the root. */
+  flushTimeoutMs?: number
   onFallback?: () => void
   ui?: Partial<UiState>
 }
 
-const CLOSED = 2
+const ROOT = parseConversationId(1)
+const EVENT_SOURCE_CLOSED_NO_RETRY = 2
+const SILENT_STREAM_IS_DEAD_MS = HEARTBEAT_MS * 2 + 5_000
+const STREAM_GONE_RECONNECT_RESUBSCRIBES = 410
+const utf8Bytes = new TextEncoder()
+const jsonBytes = (value: unknown) => utf8Bytes.encode(JSON.stringify(value)).byteLength
+const EMPTY_BATCH_BYTES = jsonBytes({ subscribe: [], unsubscribe: [] })
 const names = [
   'stream',
+  'viewer',
+  'pages',
   'system',
   'conversations',
   'view',
@@ -82,29 +101,50 @@ const names = [
   'doc',
   'docOps',
   'tasks',
+  'conversationsOps',
+  'tasksOps',
   'notice',
+  'read',
+  'heartbeat',
 ] as const satisfies readonly (keyof ServerEvents)[]
-/** Events of one subscription, which carry its id on their first data line. */
-const subscribed = new Set<keyof ServerEvents>(['view', 'ops', 'doc', 'docOps'])
-type Handler = (name: 'view' | 'ops' | 'doc' | 'docOps', raw: string) => void
 
-/** A scoped view and/or documents of one conversation: its sorted, comma-joined kinds and its subscription. */
-interface DocStream {
-  kinds: string
-  view: boolean
-  sub: number
-  retry?: ReturnType<typeof setTimeout>
+const subscriptionIdPrefixedEvents = new Set<keyof ServerEvents>([
+  'view',
+  'ops',
+  'doc',
+  'docOps',
+  'read',
+])
+type Handler = (name: 'view' | 'ops' | 'doc' | 'docOps' | 'read', raw: string) => void
+type Spec =
+  | { conversation?: ConversationId; docs: string[]; view: boolean }
+  | { read: ReadSpec; every?: number }
+type Refused = (status: number) => void
+
+type DocChange = ServerEvents['doc'] | ServerEvents['docOps']
+type ReadNotice = ReadPayload & { rev?: number }
+interface ReadWatch {
+  read: ReadSpec
+  every?: number
+  onEvent: (event: ReadNotice) => void
+  refused?: boolean
+}
+interface DocWatch {
+  count: number
+  refused?: Set<ConversationId>
+}
+interface Wanted {
+  spec: Spec
+  handler: Handler
+  readWatch?: ReadWatch
+  docWatch?: { watch: DocWatch; target: ConversationId }
 }
 
-/**
- * `docs` after a `doc` snapshot or `docOps` batch. Ops need their subscription's snapshot: a kind without one, such as a
- * kind watched again, waits for the new subscription that brings it.
- */
-function applyDoc(docs: Docs, event: ServerEvents['doc'] | ServerEvents['docOps']): Docs {
+function applyDoc(docs: Docs, event: DocChange): Docs {
   if ('value' in event) return { ...docs, [event.kind]: event.value }
-  const current = docs[event.kind]
-  if (current === undefined) return docs
-  return { ...docs, [event.kind]: applyImmutable(current ?? {}, event.ops) }
+  const subscriptionSnapshot = docs[event.kind]
+  if (subscriptionSnapshot === undefined) return docs
+  return { ...docs, [event.kind]: applyImmutable(subscriptionSnapshot ?? {}, event.ops) }
 }
 
 export function createStore(options: StoreOptions = {}) {
@@ -116,6 +156,7 @@ export function createStore(options: StoreOptions = {}) {
     docs: {},
     docsOf: {},
     conversations: [],
+    pages: [],
     notices: [],
     ui: {
       paletteOpen: false,
@@ -125,45 +166,68 @@ export function createStore(options: StoreOptions = {}) {
     },
   }
   const listeners = new Set<() => void>()
-  const docKinds = new Map<string, number>()
-  /** Watch counts of documents of given conversations, by conversation id, then kind. */
-  const watchedOf = new Map<number, Map<string, number>>()
-  const watchedViews = new Map<number, number>()
-  /** One subscription per retained conversation, carrying its view and all its watched kinds. */
-  const docStreams = new Map<number, DocStream>()
-  /**
-   * The tab's one stream carries every subscription: the shown conversation's (`main`) and one per retained
-   * conversation. Browsers allow a handful of connections per host, so each further stream would block other requests.
-   */
-  let source: EventSourceLike | undefined
-  /** The open stream's id, which subscriptions are made on; absent until it arrives and after a drop. */
+  const docKinds = new Map<string, DocWatch>()
+
+  const docWatchCountsByConversation = new Map<ConversationId, Map<string, DocWatch>>()
+  const watchedViews = new Map<ConversationId, number>()
+  const watchedReads = new Map<string, ReadWatch>()
+
+  let multiplexedEventSource: EventSourceLike | undefined
+
   let streamId: string | undefined
   const handlers = new Map<number, Handler>()
   let nextSub = 0
-  let main: number | undefined
+  const live = new Map<string, { sub: number; readWatch?: ReadWatch }>()
+  const opening = new Map<number, { spec: Spec; failed: Refused }>()
+  const closing = new Set<number>()
   let opened = false
-  let retry: ReturnType<typeof setTimeout> | undefined
-  let resubscribe: ReturnType<typeof setTimeout> | undefined
-  let sync: ReturnType<typeof setTimeout> | undefined
+  let cancelRetry: Cancel | undefined
+  let cancelReconcile: Cancel | undefined
+  let cancelResubscribe: Cancel | undefined
+  let cancelFlushTimeout: Cancel | undefined
+  let cancelSilence: Cancel | undefined
+  let heardAt = 0
+  let activeFlush: AbortController | undefined
+  let flushQueued = false
+  let flushing = false
+  let maxBatchSize = Infinity
   let noticeId = 0
   let stopped = true
-  /**
-   * The last `keep` views shown in this tab, by conversation, with the snapshot text each came from: showing one again
-   * paints it at once while its stream refreshes it, and a refresh that sends the same snapshot changes nothing.
-   */
-  const recent = new Map<number, { view: StreamedView; raw?: string }>()
-  const keep = 6
-  /**
-   * The last text of each whole-state event. Every (re)connect resends them, mostly unchanged: skipping an identical one
-   * spares the parse and a re-render of everything that reads it (the conversation list is megabytes in a long history).
-   */
-  const lastRaw: Partial<Record<keyof ServerEvents, string>> = {}
-  const snapshots = new Set<keyof ServerEvents>(['system', 'conversations', 'tasks'])
+
+  const recentViewsWithRawSnapshots = new Map<
+    ConversationId,
+    { view: StreamedView; raw?: string }
+  >()
+  const retainedConversationLimit = 6
+
+  let lastSystemText: string | undefined
+  let visible: boolean | undefined
+  let lastAttempt: { stream: string; visible: boolean } | undefined
+  let announcing: string | undefined
+  function announce() {
+    const stream = streamId
+    if (visible === undefined || stream === undefined || announcing === stream) return
+    if (lastAttempt?.stream === stream && lastAttempt.visible === visible) return
+    lastAttempt = { stream, visible }
+    announcing = stream
+    void request(`/api/events/${stream}/presence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visible }),
+    })
+      .catch(keepLast)
+      .finally(() => {
+        if (announcing !== stream) return
+        announcing = undefined
+        announce()
+      })
+  }
   function remember(view: StreamedView, raw?: string) {
     const id = view.conversation.id
-    recent.delete(id)
-    recent.set(id, { view, raw })
-    if (recent.size > keep) recent.delete(recent.keys().next().value!)
+    recentViewsWithRawSnapshots.delete(id)
+    recentViewsWithRawSnapshots.set(id, { view, raw })
+    if (recentViewsWithRawSnapshots.size > retainedConversationLimit)
+      recentViewsWithRawSnapshots.delete(recentViewsWithRawSnapshots.keys().next().value!)
   }
 
   function set(change: Partial<State>) {
@@ -176,6 +240,19 @@ export function createStore(options: StoreOptions = {}) {
 
   function handle(name: keyof ServerEvents, data: unknown) {
     switch (name) {
+      case 'viewer': {
+        const { viewer } = data as ServerEvents['viewer']
+        if (state.viewer !== viewer) set({ viewer })
+        break
+      }
+      case 'pages':
+        set({ pages: data as ServerEvents['pages'] })
+        break
+      case 'stream':
+      case 'view':
+      case 'read':
+      case 'heartbeat':
+        break
       case 'system': {
         const system = data as SystemInfo
         const restarted =
@@ -183,21 +260,34 @@ export function createStore(options: StoreOptions = {}) {
           (state.system.process.pid !== system.process.pid ||
             state.system.process.generation !== system.process.generation)
         set({ system })
-        // oxlint-disable-next-line typescript/no-floating-promises -- refreshModels catches fetch failures and retries on the next system event.
         if (!state.models || restarted) void refreshModels()
         break
       }
       case 'conversations': {
-        // The server resends the whole list when one row changes: unchanged rows keep their object, so readers of one
-        // row (`useConversationSummary`) skip the re-render.
         const previous = new Map(state.conversations.map((summary) => [summary.id, summary]))
         const conversations = (data as ServerEvents['conversations']).map((summary) => {
           const kept = previous.get(summary.id)
-          return kept && JSON.stringify(kept) === JSON.stringify(summary) ? kept : summary
+          const unchangedRowKeepsIdentity = kept && JSON.stringify(kept) === JSON.stringify(summary)
+          return unchangedRowKeepsIdentity ? kept : summary
         })
-        set({ conversations })
+        const unchanged =
+          conversations.length === state.conversations.length &&
+          conversations.every((summary, index) => summary === state.conversations[index])
+        if (!unchanged) set({ conversations })
         break
       }
+      case 'conversationsOps':
+        set({
+          conversations: applyImmutable(
+            state.conversations,
+            data as ServerEvents['conversationsOps'],
+          ),
+        })
+        break
+      case 'tasksOps':
+        if (state.tasks)
+          set({ tasks: applyImmutable(state.tasks, data as ServerEvents['tasksOps']) })
+        break
       case 'ops':
         if (state.view) {
           const view = applyImmutable(state.view, data as ServerEvents['ops'])
@@ -216,9 +306,7 @@ export function createStore(options: StoreOptions = {}) {
         break
       case 'doc':
       case 'docOps': {
-        const event = data as ServerEvents['doc'] | ServerEvents['docOps']
-        if (!docKinds.has(event.kind)) break
-        const docs = applyDoc(state.docs, event)
+        const docs = applyDoc(state.docs, data as DocChange)
         if (docs !== state.docs) set({ docs })
         break
       }
@@ -236,9 +324,9 @@ export function createStore(options: StoreOptions = {}) {
     }
   }
 
-  /** A (re)connect starts from a fresh snapshot; ops of the old stream are gone with it. */
-  function receiveView(raw: string) {
-    const kept = state.requested === undefined ? undefined : recent.get(state.requested)
+  function replaceViewFromFreshSnapshot(raw: string) {
+    const kept =
+      state.requested === undefined ? undefined : recentViewsWithRawSnapshots.get(state.requested)
     if (kept && kept.raw === raw && state.view === kept.view) {
       if (state.restored) set({ restored: false })
       return
@@ -248,192 +336,442 @@ export function createStore(options: StoreOptions = {}) {
     set({ view, restored: false })
   }
 
-  /**
-   * Subscribe to a conversation on the open stream; `failed` gets the status of a refusal (0 for a network error) while
-   * the subscription is current. Without a stream yet, its `stream` event reopens every subscription instead.
-   */
-  function subscribe(
-    spec: { conversation?: number; docs: string[]; view: boolean },
-    handler: Handler,
-    failed: (status: number) => void,
-  ) {
+  function subscribe(spec: Spec, handler: Handler, failed: Refused) {
     const sub = ++nextSub
     handlers.set(sub, handler)
-    const stream = streamId
-    if (stream === undefined) return sub
-    const refused = (status: number) => {
-      if (handlers.has(sub) && streamId === stream) failed(status)
-    }
-    void request(`/api/events/${stream}/${sub}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(spec),
-    }).then(
-      (response) => {
-        if (!response.ok) refused(response.status)
-      },
-      () => refused(0),
-    )
+    if (streamId === undefined) return sub
+    opening.set(sub, { spec, failed })
+    scheduleFlush()
     return sub
   }
-  function unsubscribe(sub: number | undefined) {
-    if (sub === undefined || !handlers.delete(sub) || streamId === undefined) return
-    request(`/api/events/${streamId}/${sub}`, { method: 'DELETE' }).catch(() => {
-      // The stream is gone, and its subscriptions with it.
-    })
+  function retire(sub: number) {
+    if (!handlers.delete(sub) || streamId === undefined) return
+    if (opening.delete(sub)) return
+    closing.add(sub)
   }
-  /** (Re)subscribe the shown conversation with the watched kinds, replacing its previous subscription. */
-  function openMain() {
-    clearTimeout(resubscribe)
-    unsubscribe(main)
-    const requested = state.requested
-    main = subscribe(
-      { conversation: requested, docs: [...docKinds.keys()].toSorted(), view: true },
-      (name, raw) => (name === 'view' ? receiveView(raw) : handle(name, JSON.parse(raw))),
-      (status) => {
-        // The stream ended: its reconnect resubscribes.
-        if (status === 410) return
-        // A conversation that never opened is likely gone (a new home): fall back to the root.
-        if (status === 404 && requested !== undefined && !state.view) {
-          set({ requested: undefined })
-          options.onFallback?.()
-          openMain()
-        } else resubscribe = setTimeout(openMain, options.retryMs ?? 1000)
-      },
+  function scheduleFlush() {
+    if (flushQueued) return
+    flushQueued = true
+    queueMicrotask(flush)
+  }
+  function abortActiveFlush() {
+    cancelFlushTimeout?.()
+    cancelFlushTimeout = undefined
+    activeFlush?.abort()
+    activeFlush = undefined
+  }
+  function reconnectAfterRetry() {
+    cancelRetry?.()
+    abortActiveFlush()
+    multiplexedEventSource?.close()
+    multiplexedEventSource = undefined
+    forgetStream()
+    flushing = false
+    flushQueued = false
+    handlers.clear()
+    opening.clear()
+    closing.clear()
+    live.clear()
+    if (state.connection.status === 'open') setConnection('reconnecting')
+    cancelRetry = retryAfter(options.retryMs ?? 1000, connect)
+  }
+  function takeBatch() {
+    const opens = new Map<number, { spec: Spec; failed: Refused }>()
+    const closes: number[] = []
+    const locallyRefused: [number, Refused][] = []
+    let remaining = maxBatchSize
+    let bytes = EMPTY_BATCH_BYTES
+    for (const [sub, entry] of opening) {
+      if (remaining <= 0) break
+      const itemBytes = jsonBytes({ sub, ...entry.spec })
+      if (EMPTY_BATCH_BYTES + itemBytes > MAX_SUBSCRIPTION_BATCH_BYTES) {
+        opening.delete(sub)
+        locallyRefused.push([sub, entry.failed])
+        continue
+      }
+      const nextBytes = bytes + itemBytes + (opens.size > 0 ? 1 : 0)
+      if (opens.size > 0 && nextBytes > MAX_SUBSCRIPTION_BATCH_BYTES) break
+      opens.set(sub, entry)
+      opening.delete(sub)
+      bytes = nextBytes
+      remaining--
+    }
+    for (const sub of closing) {
+      if (remaining <= 0) break
+      const itemBytes = String(sub).length
+      const nextBytes = bytes + itemBytes + (closes.length > 0 ? 1 : 0)
+      if ((opens.size > 0 || closes.length > 0) && nextBytes > MAX_SUBSCRIPTION_BATCH_BYTES) break
+      closes.push(sub)
+      closing.delete(sub)
+      bytes = nextBytes
+      remaining--
+    }
+    return { opens, closes, locallyRefused }
+  }
+  function deliverRefusals(refusals: [number, number, Refused | undefined][]) {
+    let firstError: unknown
+    let failed = false
+    for (const [sub, status, refuse] of refusals) {
+      handlers.delete(sub)
+      closing.delete(sub)
+      if (!refuse) continue
+      try {
+        refuse(status)
+      } catch (error) {
+        if (!failed) {
+          failed = true
+          firstError = error
+        }
+      }
+    }
+    if (failed) throw firstError
+  }
+  function flush() {
+    if (!flushQueued || flushing) return
+    flushQueued = false
+    const stream = streamId
+    if (stream === undefined || (!opening.size && !closing.size)) return
+    const { opens, closes, locallyRefused } = takeBatch()
+    const localRefusals: [number, number, Refused | undefined][] = locallyRefused.map(
+      ([sub, refuse]) => [sub, 413, refuse],
+    )
+    if (!opens.size && !closes.length) {
+      if (opening.size || closing.size) scheduleFlush()
+      deliverRefusals(localRefusals)
+      return
+    }
+    flushing = true
+    const batchSize = opens.size + closes.length
+    const batch: SubscriptionsRequest = {
+      subscribe: [...opens].map(([sub, { spec }]) => ({ sub, ...spec })),
+      unsubscribe: closes,
+    }
+    const controller = new AbortController()
+    activeFlush = controller
+    const cancelTimeout = deadline(options.flushTimeoutMs ?? 15_000, () => {
+      if (activeFlush !== controller || streamId !== stream) return
+      reconnectAfterRetry()
+    })
+    cancelFlushTimeout = cancelTimeout
+    void request(`/api/events/${stream}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(batch),
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (response.status === STREAM_GONE_RECONNECT_RESUBSCRIBES) return 'gone' as const
+        if (response.status === 413) {
+          const singleOpen = opens.size === 1 && closes.length === 0
+          if (singleOpen) {
+            const [[sub, { spec }]] = opens
+            if ('read' in spec || !spec.view) return { refused: { [sub]: 413 } }
+          }
+          if (batchSize > 1) maxBatchSize = Math.max(1, Math.floor(batchSize / 2))
+          return 'ambiguous' as const
+        }
+        if (response.status !== 200) return 'ambiguous' as const
+        const answer = (await response.json()) as Partial<SubscriptionsAnswer>
+        return answeredFor(opens, answer) ? { refused: answer.refused } : ('ambiguous' as const)
+      })
+      .catch(() => 'ambiguous' as const)
+      .then((result) => {
+        if (activeFlush !== controller || streamId !== stream) return
+        if (result === 'gone') return connect()
+        if (result === 'ambiguous') return reconnectAfterRetry()
+        deliverRefusals(
+          Object.entries(result.refused).map(([id, status]) => {
+            const sub = Number(id)
+            return [sub, status, opens.get(sub)?.failed]
+          }),
+        )
+        if (!opening.size && !closing.size) maxBatchSize = Infinity
+      })
+      .finally(() => {
+        if (activeFlush !== controller) return
+        cancelTimeout()
+        cancelFlushTimeout = undefined
+        activeFlush = undefined
+        if (streamId !== stream) return
+        flushing = false
+        flushQueued = false
+        if (opening.size || closing.size) scheduleFlush()
+      })
+    deliverRefusals(localRefusals)
+  }
+
+  function answeredFor(
+    opens: ReadonlyMap<number, unknown>,
+    answer: Partial<SubscriptionsAnswer>,
+  ): answer is SubscriptionsAnswer {
+    const { ok, refused } = answer
+    return (
+      ok === true &&
+      typeof refused === 'object' &&
+      refused !== null &&
+      !Array.isArray(refused) &&
+      Object.entries(refused).every(
+        ([sub, status]) =>
+          opens.has(Number(sub)) &&
+          String(Number(sub)) === sub &&
+          Number.isInteger(status) &&
+          status >= 400 &&
+          status < 600 &&
+          status !== STREAM_GONE_RECONNECT_RESUBSCRIBES,
+      )
     )
   }
 
-  function connect() {
-    clearTimeout(retry)
-    source?.close()
-    streamId = undefined
-    const current = open('/api/events')
-    source = current
-    opened = false
-    current.addEventListener('open', () => {
-      if (source !== current) return
-      opened = true
-      setConnection('open')
+  const shownKey = () => `shown:${state.requested ?? 'root'}`
+  function docSubscription(
+    conversation: ConversationId | undefined,
+    kind: string,
+    apply: (change: DocChange) => void,
+  ): Wanted {
+    return {
+      spec: { conversation, docs: [kind], view: false },
+      handler: (_name, raw) => {
+        const change = JSON.parse(raw) as DocChange
+        if (change.kind === kind) apply(change)
+      },
+    }
+  }
+  function wanted() {
+    const result = new Map<string, Wanted>()
+    const shown = shownKey()
+    result.set(`${shown}:view`, {
+      spec: { conversation: state.requested, docs: [], view: true },
+      handler: (name, raw) =>
+        name === 'view' ? replaceViewFromFreshSnapshot(raw) : handle(name, JSON.parse(raw)),
     })
-    current.addEventListener('error', () => {
-      if (source !== current) return
-      streamId = undefined
-      setConnection(opened || state.view ? 'reconnecting' : 'connecting')
-      // EventSource retries by itself unless the server answered with an error status.
-      if (current.readyState === CLOSED) retry = setTimeout(connect, options.retryMs ?? 1000)
-    })
-    for (const name of names)
-      current.addEventListener(name, (event) => {
-        if (source !== current) return
-        const raw = (event as MessageEvent<string>).data
-        if (subscribed.has(name)) {
-          const cut = raw.indexOf('\n')
-          handlers.get(Number(raw.slice(0, cut)))?.(
-            name as Parameters<Handler>[0],
-            raw.slice(cut + 1),
-          )
-        } else if (name === 'stream') {
-          // A new stream, first or after a drop, has no subscriptions: each starts again from a snapshot.
-          streamId = (JSON.parse(raw) as ServerEvents['stream']).id
-          handlers.clear()
-          openMain()
-          // A copy: reopening one moves it to the end of the map.
-          for (const [conversation, stream] of Array.from(docStreams))
-            openDocs(conversation, stream.kinds, stream.view)
-        } else if (snapshots.has(name)) {
-          if (lastRaw[name] !== raw) {
-            lastRaw[name] = raw
-            handle(name, JSON.parse(raw))
-          } else if (name === 'system' && !state.models)
-            // The same system info still retries models a failed fetch left missing.
-            // oxlint-disable-next-line typescript/no-floating-promises -- refreshModels catches fetch failures and retries on the next system event.
-            void refreshModels()
-        } else handle(name, JSON.parse(raw))
+    const shownTarget = state.requested ?? ROOT
+    for (const [kind, watch] of docKinds) {
+      if (watch.refused?.has(shownTarget)) continue
+      result.set(`${shown}:doc:${kind}`, {
+        ...docSubscription(state.requested, kind, (change) => handle('doc', change)),
+        docWatch: { watch, target: shownTarget },
       })
-  }
-  function scheduleMain() {
-    if (stopped) return
-    clearTimeout(resubscribe)
-    resubscribe = setTimeout(openMain, 0)
-  }
-
-  function openDocs(conversation: number, kinds: string, withView: boolean) {
-    closeDocs(conversation)
-    const stream: DocStream = { kinds, view: withView, sub: 0 }
-    docStreams.set(conversation, stream)
-    stream.sub = subscribe(
-      { conversation, docs: kinds ? kinds.split(',') : [], view: withView },
-      (name, raw) => {
-        const data = JSON.parse(raw)
-        if (name === 'view' || name === 'ops') {
-          if (!watchedViews.has(conversation)) return
+    }
+    for (const conversation of watchedViews.keys())
+      result.set(`${conversation}:view`, {
+        spec: { conversation, docs: [], view: true },
+        handler: (name, raw) => {
+          const data = JSON.parse(raw)
           const current = state.viewsOf[conversation]
           const view =
             name === 'view'
               ? (data as StreamedView)
               : current && applyImmutable(current, data as ServerEvents['ops'])
           if (view) set({ viewsOf: { ...state.viewsOf, [conversation]: view } })
-          return
-        }
-        const change = data as ServerEvents['doc'] | ServerEvents['docOps']
-        if (!watchedOf.get(conversation)?.has(change.kind)) return
-        const docs = state.docsOf[conversation] ?? {}
-        const next = applyDoc(docs, change)
-        if (next !== docs) set({ docsOf: { ...state.docsOf, [conversation]: next } })
-      },
-      (status) => {
-        // The stream ended: its reconnect resubscribes.
-        if (status !== 410)
-          stream.retry = setTimeout(
-            () => openDocs(conversation, kinds, withView),
-            options.retryMs ?? 1000,
+        },
+      })
+    for (const [conversation, kinds] of docWatchCountsByConversation)
+      for (const [kind, watch] of kinds) {
+        if (watch.refused?.has(conversation)) continue
+        result.set(`${conversation}:doc:${kind}`, {
+          ...docSubscription(conversation, kind, (change) => {
+            const docs = state.docsOf[conversation] ?? {}
+            const next = applyDoc(docs, change)
+            if (next !== docs) set({ docsOf: { ...state.docsOf, [conversation]: next } })
+          }),
+          docWatch: { watch, target: conversation },
+        })
+      }
+    for (const [key, readWatch] of watchedReads) {
+      if (readWatch.refused) continue
+      const { read, every } = readWatch
+      result.set(`read:${key}`, {
+        spec: every === undefined ? { read } : { read, every },
+        readWatch,
+        handler: (name, raw) => {
+          if (name !== 'read' || watchedReads.get(key) !== readWatch) return
+          const parsed = JSON.parse(raw) as ReadNotice
+          readWatch.onEvent(
+            parsed.rev === undefined || Number.isSafeInteger(parsed.rev)
+              ? parsed
+              : { ...parsed, rev: undefined },
           )
-      },
-    )
-  }
-  function closeDocs(conversation: number) {
-    const stream = docStreams.get(conversation)
-    unsubscribe(stream?.sub)
-    clearTimeout(stream?.retry)
-    docStreams.delete(conversation)
-  }
-  /** Scoped views and explicit document watches share one subscription per conversation. */
-  function syncDocs() {
-    const conversations = new Set([...watchedOf.keys(), ...watchedViews.keys()])
-    for (const conversation of docStreams.keys())
-      if (!conversations.has(conversation)) closeDocs(conversation)
-    const docsOf: Record<number, Docs> = {}
-    for (const conversation of conversations) {
-      const kinds = watchedOf.get(conversation) ?? new Map<string, number>()
-      const list = [...kinds.keys()].toSorted().join(',')
-      const stream = docStreams.get(conversation)
-      const view = watchedViews.has(conversation)
-      // A view watched again needs a fresh snapshot, so adding or dropping it resubscribes.
-      if (stream?.kinds !== list || stream.view !== view) openDocs(conversation, list, view)
-      // Kinds nobody watches anymore go; the rest keep their value until the new subscription's snapshot replaces it.
-      // Unchanged documents stay the same object, so watching another conversation re-renders none of their readers.
-      const current = state.docsOf[conversation] ?? {}
-      docsOf[conversation] = Object.keys(current).every((kind) => kinds.has(kind))
-        ? current
-        : Object.fromEntries(Object.entries(current).filter(([kind]) => kinds.has(kind)))
+        },
+      })
     }
-    const viewsOf = Object.fromEntries(
-      Object.entries(state.viewsOf).filter(([id]) => watchedViews.has(Number(id))),
-    )
-    set({ docsOf, viewsOf })
+    return result
   }
-  function scheduleSync() {
+
+  function refusedOpen(
+    key: string,
+    sub: number,
+    status: number,
+    readWatch?: ReadWatch,
+    docWatch?: { watch: DocWatch; target: ConversationId },
+  ) {
+    if (live.get(key)?.sub !== sub) return
+    live.delete(key)
+    if (docWatch && status === 413) {
+      if (docWatch.watch.count > 0) {
+        docWatch.watch.refused ??= new Set()
+        if (!docWatch.watch.refused.has(docWatch.target)) {
+          docWatch.watch.refused.add(docWatch.target)
+          handle('notice', {
+            level: 'error',
+            message: `Subscription too large: ${key.slice(0, 120)}`,
+          })
+        }
+      } else scheduleReconcile()
+      return
+    }
+    if (readWatch && status >= 400 && status < 500) {
+      if (watchedReads.get(key.slice(5)) === readWatch) {
+        readWatch.refused = true
+        readWatch.onEvent({ error: 'The server refused this read', status })
+      } else scheduleReconcile()
+      return
+    }
+    const requested = state.requested
+    if (status === 404 && requested !== undefined && key === `${shownKey()}:view`) {
+      retireShownUntilReconcile()
+      recentViewsWithRawSnapshots.delete(requested)
+      set({ requested: undefined, missing: requested, view: undefined, restored: false, docs: {} })
+      options.onFallback?.()
+      reconcile()
+    } else
+      cancelResubscribe ??= retryAfter(options.retryMs ?? 1000, () => {
+        cancelResubscribe = undefined
+        reconcile()
+      })
+  }
+  function forgetStream() {
+    streamId = undefined
+    if (state.pages.length) set({ pages: [] })
+  }
+  function retireShownUntilReconcile() {
+    for (const [key, { sub }] of live)
+      if (key.startsWith('shown:')) {
+        live.delete(key)
+        retire(sub)
+      }
+  }
+
+  function reconcile() {
+    cancelReconcile?.()
+    cancelReconcile = undefined
     if (stopped) return
-    clearTimeout(sync)
-    sync = setTimeout(syncDocs, 0)
+    const want = wanted()
+    for (const [key, { sub, readWatch }] of live) {
+      const next = want.get(key)
+      if (next && next.readWatch === readWatch) continue
+      live.delete(key)
+      retire(sub)
+    }
+    if (closing.size) scheduleFlush()
+    if (streamId !== undefined)
+      for (const [key, { spec, handler, readWatch, docWatch }] of want)
+        if (!live.has(key)) {
+          const sub: number = subscribe(spec, handler, (status) =>
+            refusedOpen(key, sub, status, readWatch, docWatch),
+          )
+          live.set(key, { sub, readWatch })
+        }
+    const keep = <T>(record: Readonly<Record<string, T>>, has: (key: string) => boolean) =>
+      Object.keys(record).every(has)
+        ? record
+        : Object.fromEntries(Object.entries(record).filter(([key]) => has(key)))
+    const docsOf: Record<number, Docs> = {}
+    for (const [conversation, kinds] of docWatchCountsByConversation)
+      docsOf[conversation] = keep(state.docsOf[conversation] ?? {}, (kind) => kinds.has(kind))
+    const nextDocs = keep(state.docs, (kind) => docKinds.has(kind))
+    const nextDocsOf =
+      Object.keys(state.docsOf).length === docWatchCountsByConversation.size &&
+      Object.entries(docsOf).every(([id, docs]) => docs === state.docsOf[Number(id)])
+        ? state.docsOf
+        : docsOf
+    const nextViewsOf = keep(state.viewsOf, (id) =>
+      watchedViews.has(parseConversationId(Number(id))),
+    )
+    if (nextDocs !== state.docs || nextDocsOf !== state.docsOf || nextViewsOf !== state.viewsOf)
+      set({ docs: nextDocs, docsOf: nextDocsOf, viewsOf: nextViewsOf })
+  }
+  function scheduleReconcile() {
+    if (!stopped) cancelReconcile ??= nextTurn(reconcile)
+  }
+
+  function heard(source: EventSourceLike) {
+    heardAt = Date.now()
+    cancelSilence?.()
+    cancelSilence = deadline(SILENT_STREAM_IS_DEAD_MS, () => {
+      if (multiplexedEventSource === source) connect()
+    })
+  }
+  function checkStream() {
+    if (!stopped && Date.now() - heardAt > HEARTBEAT_MS) connect()
+  }
+
+  function connect() {
+    cancelRetry?.()
+    abortActiveFlush()
+    multiplexedEventSource?.close()
+    forgetStream()
+    flushing = false
+    if (state.connection.status === 'open') setConnection('reconnecting')
+    const current = open('/api/events')
+    multiplexedEventSource = current
+    opened = false
+    heard(current)
+    current.addEventListener('open', () => {
+      if (multiplexedEventSource !== current) return
+      opened = true
+      setConnection('open')
+    })
+    current.addEventListener('error', () => {
+      if (multiplexedEventSource !== current) return
+      forgetStream()
+      abortActiveFlush()
+      flushing = false
+      flushQueued = false
+      setConnection(opened || state.view ? 'reconnecting' : 'connecting')
+
+      if (current.readyState === EVENT_SOURCE_CLOSED_NO_RETRY)
+        cancelRetry = retryAfter(options.retryMs ?? 1000, connect)
+    })
+    for (const name of names)
+      current.addEventListener(name, (event) => {
+        if (multiplexedEventSource !== current) return
+        heard(current)
+        const raw = (event as MessageEvent<string>).data
+        if (subscriptionIdPrefixedEvents.has(name)) {
+          const cut = raw.indexOf('\n')
+          handlers.get(Number(raw.slice(0, cut)))?.(
+            name as Parameters<Handler>[0],
+            raw.slice(cut + 1),
+          )
+        } else if (name === 'stream') {
+          const handshake = JSON.parse(raw) as ServerEvents['stream']
+          streamId = handshake.id
+          if (state.login !== handshake.login) set({ login: handshake.login })
+          announce()
+          abortActiveFlush()
+          flushing = false
+          flushQueued = false
+          handlers.clear()
+          opening.clear()
+          closing.clear()
+          live.clear()
+          reconcile()
+          flush()
+        } else if (name === 'system') {
+          if (lastSystemText !== raw) {
+            lastSystemText = raw
+            handle(name, JSON.parse(raw))
+          } else if (!state.models) void refreshModels()
+        } else handle(name, JSON.parse(raw))
+      })
   }
 
   async function refreshModels() {
     try {
       const response = await request('/api/models')
       if (response.ok) set({ models: (await response.json()) as ModelsResponse })
-    } catch {
-      // The next system event retries.
+    } catch (error) {
+      keepLast(error)
     }
   }
 
@@ -449,81 +787,107 @@ export function createStore(options: StoreOptions = {}) {
       if (!stopped) return
       stopped = false
       connect()
-      syncDocs()
+      reconcile()
     },
+    checkStream,
     stop() {
       stopped = true
-      clearTimeout(retry)
-      clearTimeout(resubscribe)
-      clearTimeout(sync)
-      // Closing the stream closes its subscriptions.
-      streamId = undefined
-      for (const conversation of docStreams.keys()) closeDocs(conversation)
-      unsubscribe(main)
-      main = undefined
-      source?.close()
-      source = undefined
+      cancelRetry?.()
+      cancelSilence?.()
+      cancelSilence = undefined
+      cancelReconcile?.()
+      cancelReconcile = undefined
+      cancelResubscribe?.()
+      cancelResubscribe = undefined
+      abortActiveFlush()
+
+      forgetStream()
+      flushing = false
+      flushQueued = false
+      maxBatchSize = Infinity
+      handlers.clear()
+      opening.clear()
+      closing.clear()
+      live.clear()
+      multiplexedEventSource?.close()
+      multiplexedEventSource = undefined
+      if (state.connection.status === 'open') setConnection('reconnecting')
     },
-    /** Show another conversation: its replica replaces the current one, from the start when it was shown before. */
-    show(id: number | undefined) {
+
+    present(shown: boolean) {
+      if (visible === shown) return
+      visible = shown
+      announce()
+    },
+
+    show(id: ConversationId | undefined) {
       if (id === state.requested) return
-      const kept = id === undefined ? undefined : recent.get(id)?.view
+      retireShownUntilReconcile()
+      const kept = id === undefined ? undefined : recentViewsWithRawSnapshots.get(id)?.view
       set({
         requested: id,
         view: kept,
         restored: kept !== undefined,
         docs: {},
       })
-      scheduleMain()
+      scheduleReconcile()
     },
-    /** Retain a live replica without changing the shown conversation. Multiple scopes share one stream. */
-    watchConversation(id: number) {
+
+    dismissMissingConversation(id: ConversationId) {
+      if (state.missing === id) set({ missing: undefined })
+    },
+
+    watchConversation(id: ConversationId) {
       watchedViews.set(id, (watchedViews.get(id) ?? 0) + 1)
-      scheduleSync()
+      scheduleReconcile()
       return () => {
         const left = (watchedViews.get(id) ?? 1) - 1
         if (left > 0) watchedViews.set(id, left)
         else watchedViews.delete(id)
-        scheduleSync()
+        scheduleReconcile()
       }
     },
-    /** Stream an extension document of the shown conversation until the returned release runs. */
+
     watchDoc(kind: string) {
-      const count = docKinds.get(kind) ?? 0
-      docKinds.set(kind, count + 1)
-      if (count === 0) scheduleMain()
+      const watch = docKinds.get(kind) ?? { count: 0 }
+      watch.count++
+      docKinds.set(kind, watch)
+      scheduleReconcile()
       return () => {
-        const left = (docKinds.get(kind) ?? 1) - 1
-        if (left > 0) docKinds.set(kind, left)
-        else {
-          docKinds.delete(kind)
-          const { [kind]: _removed, ...docs } = state.docs
-          set({ docs })
-        }
+        if (--watch.count === 0 && docKinds.get(kind) === watch) docKinds.delete(kind)
+        scheduleReconcile()
       }
     },
-    /**
-     * Stream an extension document of conversation `conversation`, shown or not, until the returned release runs.
-     * Watches of one conversation share a stream.
-     */
-    watchDocOf(conversation: number, kind: string) {
-      const kinds = watchedOf.get(conversation) ?? new Map<string, number>()
-      watchedOf.set(conversation, kinds)
-      kinds.set(kind, (kinds.get(kind) ?? 0) + 1)
-      scheduleSync()
+
+    watchDocOf(conversation: ConversationId, kind: string) {
+      const kinds = docWatchCountsByConversation.get(conversation) ?? new Map<string, DocWatch>()
+      docWatchCountsByConversation.set(conversation, kinds)
+      const watch = kinds.get(kind) ?? { count: 0 }
+      watch.count++
+      kinds.set(kind, watch)
+      scheduleReconcile()
       return () => {
-        const left = (kinds.get(kind) ?? 1) - 1
-        if (left > 0) kinds.set(kind, left)
-        else kinds.delete(kind)
-        if (!kinds.size) watchedOf.delete(conversation)
-        scheduleSync()
+        if (--watch.count === 0 && kinds.get(kind) === watch) kinds.delete(kind)
+        if (!kinds.size) docWatchCountsByConversation.delete(conversation)
+        scheduleReconcile()
+      }
+    },
+    watchRead(read: ReadSpec, every: number | undefined, onEvent: (event: ReadNotice) => void) {
+      const key = JSON.stringify([read, every ?? null])
+      const watch = { read, every, onEvent }
+      watchedReads.set(key, watch)
+      scheduleReconcile()
+      return () => {
+        if (watchedReads.get(key) !== watch) return
+        watchedReads.delete(key)
+        scheduleReconcile()
       }
     },
     refreshModels,
     setUi(change: Partial<UiState>) {
       set({ ui: { ...state.ui, ...change } })
     },
-    /** Add a notice from the browser, such as a failed command. */
+
     notify(notice: Notice) {
       handle('notice', notice)
     },

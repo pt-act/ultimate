@@ -8,7 +8,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
-const path = (name: string) => `/extensions/${name}/web.tsx`
+const path = (name: string) => `/extensions/${name}/web.solid.tsx`
 
 it('delivers to independent subscribers, isolates sync and async errors, and unsubscribes', async () => {
   const error = new Error('broken handler')
@@ -80,8 +80,12 @@ it.each(['system-first', 'facets-first'])(
       timedOut: false,
     })
     registry.receiveSystem()
-    registry.replace('broken', { default: {} })
-    registry.fail('slow', 'reload error')
+    await registry.setLoaders({
+      [path('slow')]: async () => {
+        throw new Error('reload error')
+      },
+      [path('broken')]: async () => ({ default: {} }),
+    })
     await registry.setLoaders({ [path('slow')]: async () => ({ default: {} }) })
     expect(registry.getReady()).toEqual({ ready: true, timedOut: false, failed: [], pending: [] })
     expect(ready).toHaveBeenCalledTimes(1)

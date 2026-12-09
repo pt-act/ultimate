@@ -5,8 +5,9 @@ import type { Cursor, LiveState, UsageState } from '@earendil-works/pi-durable'
 import type { ActionContext } from '../../server/actions.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { createRateSampler, keys, zero, type Rates, type RateSample } from './rates.ts'
-import { usageTotals } from './context.ts'
+import { usageTotals } from './context.shared.ts'
 import { implementAction } from '../../lib/actions.ts'
+import { every } from '../../lib/timers.shared.ts'
 import { RatesAction } from './refs.ts'
 
 type Totals = ReturnType<typeof usageTotals>
@@ -35,25 +36,15 @@ const partial = (live: LiveState | null | undefined): Rates => {
     : zero()
 }
 
-type Host = Pick<ExtensionHost, 'harness' | 'onOpen' | 'onClose' | 'notice'>
+type Host = Pick<ExtensionHost, 'harness' | 'onOpen' | 'notice'>
 export default function statusLine(host: Host) {
   let latest: RateSample | null = null
   let spend: Totals = usageTotals({ models: {}, tools: {} })
-  let unsubscribe: (() => void) | undefined
-  let timer: ReturnType<typeof setInterval> | undefined
-  let epoch = 0
   snapshots.set(host, () => latest && { ...latest, totals: { ...spend } })
-  const stop = () => {
-    epoch++
-    clearInterval(timer)
-    unsubscribe?.()
-    unsubscribe = undefined
-    latest = null
-  }
-  host.onClose(async () => stop())
-  host.onOpen(async () => {
-    stop()
-    const opened = epoch
+  host.onOpen(async (opened) => {
+    opened.defer(() => {
+      latest = null
+    })
     const harness = host.harness()
     const documents = new Map<number, { settled: Rates; partial: Rates }>()
     const spending = new Map<number, Totals>()
@@ -88,14 +79,8 @@ export default function statusLine(host: Host) {
           }
           cursor = page.next
         } while (cursor !== undefined)
-        if (opened !== epoch) return
         sample(performance.now(), total)
-        // Subscribe while this atomic seed still holds the commit boundary. Its own publication
-        // is safe to adopt again (absolute counters); no following commit can slip past the seed.
-        // Not a reactor: token rates follow Pi's usage and live documents, not domain events. Pi stores streamed partials
-        // up to persistWithinMs (1 s) late; a 30 s rate window absorbs that, and the commit that settles an answer reads
-        // pi.live, so its held partials are stored first and settled and partial never count the same tokens twice.
-        unsubscribe = onCommit(harness, (publication) => {
+        const unsubscribe = onCommit(harness, (publication) => {
           for (const change of publication.changes) {
             if (change.type !== 'document' || change.conversationId === undefined) continue
             if (change.record.kind === UsageDoc.definition.kind) {
@@ -110,16 +95,16 @@ export default function statusLine(host: Host) {
                 partial(change.kind === 'change' ? change.value : null),
               )
           }
-          // Do not sample here: settled + partial must be adopted from the whole publication.
         })
+        opened.defer(unsubscribe)
       }, context)
-      if (opened !== epoch) return
-      timer = setInterval(() => {
-        latest = sample(performance.now(), total)
-      }, 1000)
+      opened.defer(
+        every(1000, () => {
+          latest = sample(performance.now(), total)
+        }),
+      )
     } catch (error) {
-      if (opened !== epoch) return
-      stop()
+      await opened.disposeAsync()
       host.notice(`Instance token rates unavailable: ${String(error)}`)
     }
   })

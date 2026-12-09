@@ -1,19 +1,21 @@
+import type { ConversationId } from '@earendil-works/pi-durable'
 import { randomUUID } from 'node:crypto'
 import { readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import type { Context } from '@earendil-works/chord'
+import type { Context } from '@earendil-works/chord/context'
 import { BACKGROUND_CONTEXT, withCancel } from '@earendil-works/chord/context'
 import { bool, num, obj, opt, str } from '@earendil-works/pi-schema'
 import {
-  type ConversationId,
   defineDoc,
   defineExtension,
   defineTool,
-  InboxDoc,
   LiveDoc,
+  ROOT_CONVERSATION_ID,
   type ToolExecutionApi,
+  type Tx,
   type ToolExecutionResult,
+  type ToolPark,
   type ToolRegistration,
   wrapTool,
 } from '@earendil-works/pi-durable'
@@ -24,14 +26,117 @@ import {
   createReadTool,
   createWriteTool,
 } from '@earendil-works/pi-durable/tools'
-import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node'
+import { formatDuration } from '../../lib/format.shared.ts'
 import { git } from '../../lib/git.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { implementAction } from '../../lib/actions.ts'
-import { CancelAction, CancelledDoc, Committed } from './refs.ts'
+import { watchSteer } from '../../lib/steer.ts'
+import {
+  BackgroundEndedEntry,
+  BackgroundStarted,
+  CancelAction,
+  CancelledDoc,
+  Committed,
+} from './refs.ts'
+import { Concluded, ConversationsApi } from '../conversations/api.ts'
+import { defineEffect } from '../../lib/effect.ts'
+import { BackgroundGroups, PendingWork } from './api.ts'
+import {
+  dropHostNodeEnv,
+  forgetCommand,
+  forgetStarted,
+  recordStarted,
+  startBackground,
+  type Started,
+  startedByThisProcess,
+  stopStarted,
+  sweepEarlierProcesses,
+  type Swept,
+  takeStarted,
+} from './background.ts'
+import { logTail } from '../../lib/log-tail.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
+import { inProcess, settled } from '../../lib/errors.shared.ts'
+import { getOrThrow } from '@earendil-works/pi-durable/env'
+import { bashRefusal, readRefusal } from './refusals.ts'
+import { createsExtension, skillHints, SkillHints } from './skill-hints.ts'
 
-/** Lets Pi's read tool shrink an image past the model's limits (2000x2000 by default) instead of refusing it. */
-const images = await createNodePhotonImages()
+const homesOf = (userHome: string) => [...new Set([userHome, homedir()])]
+
+const fileTurns = new Map<string, Promise<unknown>>()
+async function inFileTurn<T>(
+  api: ToolExecutionApi,
+  path: string,
+  context: Context,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!api.env) return run()
+  const key = getOrThrow(await api.env.absolutePath(path.replace(/^@/, ''), context))
+  const turn = settled(fileTurns.get(key) ?? Promise.resolve()).then(run)
+  fileTurns.set(key, turn)
+  try {
+    return await turn
+  } finally {
+    if (fileTurns.get(key) === turn) fileTurns.delete(key)
+  }
+}
+
+async function refuseSecretStore(
+  path: string,
+  api: ToolExecutionApi,
+  context: Context,
+  userHome: string,
+) {
+  if (!api.env) throw new Error('No execution environment is configured')
+  const opened = getOrThrow(await api.env.absolutePath(path.replace(/^@/, ''), context))
+  const refused = readRefusal(opened, homesOf(userHome))
+  if (refused) throw new Error(refused)
+  return opened
+}
+
+function refusingSecretReads(
+  read: ReturnType<typeof createReadTool>,
+  userHome: string,
+  recordRead: ReturnType<typeof skillHints>['read'],
+) {
+  return defineTool({
+    ...read,
+    async execute(args, api, context) {
+      const opened = await refuseSecretStore(args.path, api, context, userHome)
+      const result = await inFileTurn(api, args.path, context, () =>
+        read.execute(args, api, context),
+      )
+      if (!result.kind && !result.isError) await recordRead(opened, api, context)
+      return result
+    },
+  })
+}
+
+function withEditAdvice(
+  edit: ReturnType<typeof createEditTool>,
+  hints: ReturnType<typeof skillHints>,
+  userHome: string,
+) {
+  return defineTool({
+    ...edit,
+    async execute(args, api, context) {
+      await refuseSecretStore(args.path, api, context, userHome)
+      try {
+        const result = await inFileTurn(api, args.path, context, () =>
+          edit.execute(args, api, context),
+        )
+        return hints.afterChange(result, args.path, false, api, context)
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('Could not find'))
+          throw new Error(
+            `${error.message} Read that region of the file again and copy oldText from it before retrying.`,
+            { cause: error },
+          )
+        throw error
+      }
+    },
+  })
+}
 
 function defaultBashTimeout() {
   const seconds = Number(process.env.ULTIMATE_BASH_TIMEOUT ?? 600)
@@ -43,99 +148,68 @@ function defaultBashTimeout() {
 const bashTripwireMessage = (seconds: number) =>
   `Tripwire: bash ran past the ${seconds} s default limit and was stopped. Pass timeout for longer commands.`
 
-/**
- * Process-local Git hooks for one bash call. Each appends tab-separated lines (kind, sha, branch, worktree, git common
- * dir, extra) to `$ULTIMATE_COMMIT_LOG` and swallows every failure, so it can never fail a commit; the trailing `#`
- * drops the arguments Git appends.
- */
-const where = `"$(git symbolic-ref -q --short HEAD)" "$(git rev-parse --show-toplevel)" "$(git rev-parse --path-format=absolute --git-common-dir)"`
-const logCommit = `printf 'commit\\t%s\\t%s\\t%s\\t%s\\n' "$(git rev-parse HEAD)" ${where} 2>/dev/null >> "$ULTIMATE_COMMIT_LOG" || true #`
-const hooks = (conversation: number) => ({
+const hookRepoFields = `"$(git symbolic-ref -q --short HEAD)" "$(git rev-parse --show-toplevel)" "$(git rev-parse --path-format=absolute --git-common-dir)"`
+const logCommit = `printf 'commit\\t%s\\t%s\\t%s\\t%s\\n' "$(git rev-parse HEAD)" ${hookRepoFields} 2>/dev/null >> "$ULTIMATE_COMMIT_LOG" || true #`
+const nonBlockingGitHooks = (conversation: ConversationId) => ({
   'prepare-commit-msg': `git interpret-trailers --in-place --if-exists doNothing --trailer "Ultimate-Conversation: ${conversation}" "$1" #`,
   'post-commit': logCommit,
-  // `git am` and the apply backend of rebase make commits without post-commit.
   'post-applypatch': logCommit,
-  // Merges run no post-commit. Fast-forwards and squashes run post-merge too, so it also logs the HEAD before the
-  // merge and the reflog's subject (`… Fast-forward` for one).
-  'post-merge': `printf 'merge\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$(git rev-parse HEAD)" ${where} "$(git rev-parse -q --verify ORIG_HEAD)" "$(git reflog -1 --format=%gs)" 2>/dev/null >> "$ULTIMATE_COMMIT_LOG" || true #`,
-  // Git's stdin holds `old new` pairs of amended or rebased commits.
+  'post-merge': `printf 'merge\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$(git rev-parse HEAD)" ${hookRepoFields} "$(git rev-parse -q --verify ORIG_HEAD)" "$(git reflog -1 --format=%gs)" 2>/dev/null >> "$ULTIMATE_COMMIT_LOG" || true #`,
   'post-rewrite': `while read -r old new rest; do printf 'rewrite\\t%s\\t\\t\\t%s\\t%s\\n' "$new" "$(git rev-parse --path-format=absolute --git-common-dir)" "$old"; done 2>/dev/null >> "$ULTIMATE_COMMIT_LOG" || true #`,
 })
 
-/** Install the hooks for bash call `api` in `execution`; they log its commits to `log` when given. */
-export function prepareBash(
+export async function prepareBash(
   execution: BashExecution,
   api: Pick<ToolExecutionApi, 'conversationId'>,
   log?: string,
 ) {
+  const worktree = await git(execution.cwd, 'rev-parse', '--show-toplevel').catch(() => '')
+  if (!worktree.trim()) return
+  execution.env.ULTIMATE_COMMIT_WORKTREE = worktree.trim()
   let count = Number(process.env.GIT_CONFIG_COUNT ?? 0)
-  for (const [event, command] of Object.entries(hooks(api.conversationId))) {
+  for (const [event, command] of Object.entries(nonBlockingGitHooks(api.conversationId))) {
     execution.env[`GIT_CONFIG_KEY_${count}`] = `hook.ultimate-${event}.event`
     execution.env[`GIT_CONFIG_VALUE_${count++}`] = event
     execution.env[`GIT_CONFIG_KEY_${count}`] = `hook.ultimate-${event}.command`
-    execution.env[`GIT_CONFIG_VALUE_${count++}`] = command
+    execution.env[`GIT_CONFIG_VALUE_${count++}`] =
+      `[ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$ULTIMATE_COMMIT_WORKTREE" ] || exit 0; ${command}`
   }
   execution.env.GIT_CONFIG_COUNT = String(count)
   if (log) execution.env.ULTIMATE_COMMIT_LOG = log
 }
 
-/** Why a command marked `interruptible` must not be cut mid-way, if it changes something; `undefined` when it only waits. */
 export function changes(command: string) {
-  // Bash joins backslash-newline continuations before it runs a line.
-  const joined = command.replaceAll('\\\n', ' ')
+  const joinedBashLines = command.replaceAll('\\\n', ' ')
   const end = '(?=$|[\\s;&|)])'
   return (
     new RegExp(`\\bgit\\s+(?:-C\\s+\\S+\\s+|-\\S+\\s+)*(push|commit|merge)${end}`).exec(
-      joined,
+      joinedBashLines,
     )?.[1] ??
-    // A word of its own (npm install, composer install, artisan migrate:fresh), not part of a path or file name.
-    new RegExp(`(?:^|[\\s;&|(])(install|migrate)(?=$|[\\s;&|):])`).exec(joined)?.[1]
+    new RegExp(`(?:^|[\\s;&|(])(install|migrate)(?=$|[\\s;&|):])`).exec(joinedBashLines)?.[1]
   )
 }
 
-/**
- * The bash calls the user cancelled (`CancelAction`), by call id → when. Durable, so a call started before an extension
- * reload sees a cancel made after it. A restart ends a running call anyway: Pi recovers it as interrupted.
- */
-const Cancelled = defineDoc<{ calls: Record<string, number> }>({
+const DurableCancellations = defineDoc<{ calls: Record<string, number> }>({
   kind: CancelledDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
   fork: 'initial',
   initial: () => ({ calls: {} }),
 })
-export const docs = [Cancelled]
+export const docs = [DurableCancellations, BackgroundGroups, PendingWork, SkillHints]
 
-/** `40s`, `5m 09s`, `2h 05m`. */
-function took(ms: number) {
-  const seconds = Math.round(ms / 1000)
-  if (seconds < 60) return `${seconds}s`
-  if (seconds < 3600)
-    return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`
-  return `${Math.floor(seconds / 3600)}h ${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}m`
-}
-
-/**
- * Run `run` until it finishes or is stopped, whichever comes first: by the user's cancel of this call, or, when
- * `interruptible`, by a steer queued in its conversation. A steer joins a run only after the tool round, so a wait would
- * otherwise hold it; ending the command here lets the run go on and the steer be placed at once. Follow-ups wait for the
- * run's end anyway, so they never interrupt. A stopped command is killed, and the call ends with the output so far and a
- * notice, as an ordinary result.
- */
 async function untilStopped(
-  run: (context: Context) => Promise<ToolExecutionResult>,
+  run: (context: Context) => Promise<ToolExecutionResult | ToolPark>,
   api: ToolExecutionApi,
   interruptible: boolean | undefined,
   context: Context,
-): Promise<ToolExecutionResult> {
+): Promise<ToolExecutionResult | ToolPark> {
   const id = api.conversationId
-  // A watch needs the document to exist; created once per conversation.
-  if (!(await api.snapshot(Cancelled, id, context)))
-    await api.commit((tx) => tx.doc(Cancelled, id), context)
-  const cancelled = (await api.watchDoc(Cancelled, id, context))!
-  const inbox = interruptible ? await api.watchDoc(InboxDoc, id, context) : undefined
+  const cancellationDoc = await api.snapshot(DurableCancellations, id, context)
+  if (!cancellationDoc) await api.commit((tx) => tx.doc(DurableCancellations, id), context)
+  const cancelled = (await api.watchDoc(DurableCancellations, id, context))!
   const started = performance.now()
   const { context: command, cancel } = withCancel(context)
   let reason: string | undefined
@@ -147,35 +221,30 @@ async function untilStopped(
   const inspectCancelled = (value: typeof cancelled.value) => {
     if (value?.calls[api.callId] !== undefined) stop('Cancelled by the user')
   }
-  const inspectInbox = (value: NonNullable<typeof inbox>['value']) => {
-    if (value?.items.some((item) => item.mode === 'steer'))
-      stop('Interrupted by a steering message')
-  }
   cancelled.start(async (call) => {
     if (call.kind === 'value') inspectCancelled(call.value)
   })
-  inbox?.start(async (call) => {
-    if (call.kind === 'value') inspectInbox(call.value)
-  })
+  const stopSteer = interruptible
+    ? await watchSteer(api, context, () => stop('Interrupted by a steering message'))
+    : undefined
   try {
     inspectCancelled(cancelled.value)
-    if (inbox) inspectInbox(inbox.value)
     return await run(command)
   } catch (error) {
     if (!reason || context.abortSignal?.aborted) throw error
     const retained = api.retainedOutput()
-    // The notice goes last: long output keeps its tail, so a leading notice would be cut.
+    const outputWithTrailingNotice = `${retained.text || '(no output)'}\n[${reason} after ${formatDuration(performance.now() - started)}; the output above is the last the command printed.]`
     return {
       output: [
         {
           type: 'text',
-          text: `${retained.text || '(no output)'}\n[${reason} after ${took(performance.now() - started)}; the output above is the last the command printed.]`,
+          text: outputWithTrailingNotice,
         },
       ],
       structuredOutput: { output: retained.text, truncated: retained.truncated, exitCode: 130 },
     }
   } finally {
-    await Promise.all([cancelled.stop(), inbox?.stop()])
+    await Promise.all([cancelled.stop(), stopSteer?.()])
   }
 }
 
@@ -186,7 +255,7 @@ export const actions = {
       args && typeof args === 'object' && !Array.isArray(args) ? args.callId : undefined
     if (typeof callId !== 'string' || conversationId === undefined)
       throw new Error('Invalid bash call')
-    const id = conversationId as ConversationId
+    const id = conversationId
     await host.harness().commit(async (tx) => {
       const live = await tx.doc(LiveDoc, id)
       const running = new Set(
@@ -195,8 +264,7 @@ export const actions = {
         ),
       )
       if (!running.has(callId)) throw new Error('That bash call is not running')
-      const calls = (await tx.doc(Cancelled, id)).calls
-      // Calls never remove their own marks (one could land as a call ends); each cancel drops those of ended calls.
+      const calls = (await tx.doc(DurableCancellations, id)).calls
       for (const ended of Object.keys(calls)) if (!running.has(ended)) delete calls[ended]
       calls[callId] = Date.now()
     }, BACKGROUND_CONTEXT)
@@ -212,12 +280,7 @@ type Made = {
   rewrittenFrom?: string
 }
 
-/**
- * The commits a bash call made, from its hook log at `path`, which this removes. Only a commit line, or a post-merge
- * line for a real merge commit (first parent the HEAD before it, not a fast-forward), records a commit; a rewrite line
- * only adds `rewrittenFrom` to one, since a resumed rebase also lists commits an earlier call made.
- */
-async function madeCommits(path: string, conversation: number) {
+async function madeCommits(path: string, conversation: ConversationId) {
   const log = await readFile(path, 'utf8').catch(() => '')
   await rm(path, { force: true })
   const made = new Map<string, Made>()
@@ -239,10 +302,9 @@ async function madeCommits(path: string, conversation: number) {
   }
   const byRepo = Map.groupBy(made.values(), (commit) => commit.common)
   const events = []
-  for (const [common, commits] of byRepo) {
-    // The commits stay readable from the repository after their worktree is gone.
+  for (const [sharedGitDir, commits] of byRepo) {
     const shown = await git(
-      common,
+      sharedGitDir,
       'log',
       '--no-walk=unsorted',
       '--format=%H%x00%P%x00%s%x1e',
@@ -258,10 +320,11 @@ async function madeCommits(path: string, conversation: number) {
       const found = details.get(commit.sha)
       if (!found) continue
       const parents = found.parents ? found.parents.split(' ') : []
-      // A squash leaves HEAD where it was, which is no merge commit on the HEAD before it.
-      const before = merges.get(commit.sha)
-      if (before !== undefined && !(parents.length > 1 && parents[0] === before)) continue
-      const repo = basename(common) === '.git' ? dirname(common) : common
+      const headBeforeMerge = merges.get(commit.sha)
+      const notOwnMergeCommit =
+        headBeforeMerge !== undefined && !(parents.length > 1 && parents[0] === headBeforeMerge)
+      if (notOwnMergeCommit) continue
+      const repo = basename(sharedGitDir) === '.git' ? dirname(sharedGitDir) : sharedGitDir
       events.push({
         conversation,
         sha: commit.sha,
@@ -277,7 +340,125 @@ async function madeCommits(path: string, conversation: number) {
   return events
 }
 
-export default function codingTools(host: Pick<ExtensionHost, 'emit'>) {
+export default function codingTools(
+  host: Pick<
+    ExtensionHost,
+    | 'emit'
+    | 'harness'
+    | 'home'
+    | 'userHome'
+    | 'images'
+    | 'need'
+    | 'notice'
+    | 'onOpen'
+    | 'react'
+    | 'skills'
+  >,
+) {
+  const hints = skillHints(host.skills)
+  const write = createWriteTool()
+  const advisedWrite = defineTool({
+    ...write,
+    async execute(args, api, context) {
+      await refuseSecretStore(args.path, api, context, host.userHome)
+      const newExtension = await createsExtension(args.path, api, context)
+      const result = await inFileTurn(api, args.path, context, () =>
+        write.execute(args, api, context),
+      )
+      return hints.afterChange(result, args.path, newExtension, api, context)
+    },
+  })
+  const concludedWithOwners = async (tx: Tx, conversation: ConversationId) => {
+    const ended = await host.need(ConversationsApi).concludedIn(tx)
+    for (let id: ConversationId | undefined = conversation; id !== undefined;) {
+      if (ended.has(id)) return true
+      id = (await tx.conversation(id))?.owner?.conversationId
+    }
+    return false
+  }
+  const reportEnded = async (
+    conversation: ConversationId,
+    { name, command, pgid, log }: { name: string; command: string; pgid: number; log: string },
+    { exitCode, signal }: { exitCode: number | null; signal: string | null },
+  ) => {
+    const tail = await logTail(log)
+    const how = signal ? `was ended by ${signal}` : `exited with code ${exitCode}`
+    const content = `Background process group ${pgid} ${how}: ${command}\nLog: ${log}\n${tail ? `Last lines:\n${tail}` : '(no output)'}`
+    const harness = host.harness()
+    const handle = await harness.conversation(conversation, BACKGROUND_CONTEXT)
+    if (!handle) return
+    await harness.commit(async (tx) => {
+      if (!(await concludedWithOwners(tx, conversation)))
+        await handle.admit(tx, {
+          type: 'input',
+          requestId: `background-ended:${name}`,
+          whenBusy: 'steer',
+          entry: {
+            kind: BackgroundEndedEntry.kind,
+            data: { command, pgid, exitCode, signal, log, tail },
+          },
+          content,
+        })
+      await forgetStarted(tx, (other) => other !== name)
+    }, BACKGROUND_CONTEXT)
+    await forgetCommand(host.home, { conversation, name })
+  }
+  const reportRestart = async ({ conversation, name, pgid, command, log }: Swept) => {
+    const tail = await logTail(log)
+    const harness = host.harness()
+    const handle = await harness.conversation(conversation, BACKGROUND_CONTEXT)
+    if (!handle) return
+    const group = pgid === null ? 'Background process group' : `Background process group ${pgid}`
+    await harness.commit(async (tx) => {
+      if (await concludedWithOwners(tx, conversation)) return
+      await handle.admit(tx, {
+        type: 'input',
+        requestId: `background-ended:${name}`,
+        whenBusy: 'steer',
+        entry: {
+          kind: BackgroundEndedEntry.kind,
+          data: { command, pgid: pgid ?? 0, exitCode: null, signal: 'restart', log, tail },
+        },
+        content: `${group} was stopped when Ultimate restarted: ${command}. Log: ${log}. Rerun it if you still need it.`,
+      })
+    }, BACKGROUND_CONTEXT)
+  }
+  host.onOpen(() =>
+    sweepEarlierProcesses(host.home, startedByThisProcess, reportRestart)
+      .then(() =>
+        host.harness().commit((tx) => forgetStarted(tx, startedByThisProcess), BACKGROUND_CONTEXT),
+      )
+      .catch((error: unknown) =>
+        host.notice(`Stopping background processes an earlier Ultimate left: ${String(error)}`),
+      ),
+  )
+  const StopBackground = defineEffect<{ groups: Started[] }, null>(
+    'coding-tools.stop-background',
+    async ({ groups }) => {
+      await stopStarted(host.home, groups)
+      return null
+    },
+    async (_tx, { groups }, outcome) => {
+      if (!outcome.ok)
+        host.notice(
+          `Stopping background processes of #${[...new Set(groups.map((group) => group.conversation))].join(', #')} failed: ${outcome.error}`,
+        )
+    },
+  )
+  host.react('stop-background', [Concluded], async (tx, event) => {
+    if (!Concluded.is(event)) return
+    const groups = await takeStarted(tx, event.data.conversations)
+    if (!groups.length) return
+    await tx.createTask(
+      StopBackground,
+      { groups },
+      {
+        conversationId: ROOT_CONVERSATION_ID,
+        ownership: { kind: 'conversation' },
+        background: true,
+      },
+    )
+  })
   const shell = createBashTool()
   const parameters = obj({
     command: str({ description: 'Bash command to execute' }),
@@ -293,35 +474,92 @@ export default function codingTools(host: Pick<ExtensionHost, 'emit'>) {
           'Only for commands that just wait or poll (CI checks, deploys, a file appearing): a steering message ends the command early. Never combine with commands that change things.',
       }),
     ),
+    background: opt(
+      bool({
+        description:
+          'For servers and other long-running processes: start the command in its own process group and return at once with the group id, a log file of its output and the command that stops it. Do not add & yourself. When it ends, its exit code and the last lines of its log arrive as a new input that wakes you: do not poll or sleep on the log to wait for it. Ultimate stops it when this conversation concludes or Ultimate restarts.',
+      }),
+    ),
   })
-  // In the tool itself, not a wrap, so the events carry the call's trace and conversation.
-  const bashTool = defineTool({
+  const tracedBashTool = defineTool({
     ...shell,
     parameters,
-    async execute({ interruptible, ...args }, api, context) {
+    async execute({ interruptible, background, ...args }, api, context) {
+      const refused = bashRefusal(
+        args.command,
+        { interruptible, background },
+        homesOf(host.userHome),
+      )
+      if (refused) throw new Error(refused)
+      if (background) {
+        if (!api.env) throw new Error('No execution environment is configured')
+        const { pgid, log, started, stop, exited } = await startBackground(
+          host,
+          api.conversationId,
+          api.env.cwd,
+          args.command,
+          context.abortSignal,
+        )
+        const concluded = await api
+          .commit(async (tx) => {
+            if (await concludedWithOwners(tx, api.conversationId)) return true
+            await recordStarted(tx, started)
+            await host.emit(tx, BackgroundStarted, started)
+            return false
+          }, context)
+          .catch(async (error: unknown) => {
+            await stop()
+            throw error
+          })
+        if (concluded) {
+          await stop()
+          throw new Error('This conversation is concluded; its background processes are stopped')
+        }
+        inProcess(
+          'a restart stops the group itself, so no exit outlives the process to report',
+          exited
+            .then((outcome) =>
+              reportEnded(
+                api.conversationId,
+                { name: started.name, command: args.command, pgid, log },
+                outcome,
+              ),
+            )
+            .catch((error: unknown) =>
+              host.notice(`Reporting the end of background group ${pgid}: ${String(error)}`),
+            ),
+        )
+        const output = `Started in the background as process group ${pgid}.\nOutput: ${log}\nStop it with: kill -- -${pgid}\nDo not poll it: end your turn, its exit wakes you.`
+        return {
+          output: [{ type: 'text', text: output }],
+          structuredOutput: { output, truncated: false, exitCode: 0 },
+        }
+      }
       const change = interruptible ? changes(args.command) : undefined
       if (change)
         throw new Error(
           `An interruptible command must only wait, but this one changes things (${change}). Run the change in its own bash call, then wait in a separate interruptible one.`,
         )
-      // One log per invocation: task ids repeat across projects and a retried call reruns its task.
-      const log = join(tmpdir(), `ultimate-commits-${randomUUID()}.log`)
+      const invocationLog = join(tmpdir(), `ultimate-commits-${randomUUID()}.log`)
       const call = createBashTool({
-        prepare: (execution) => prepareBash(execution, api, log),
+        commandPrefix: dropHostNodeEnv,
+        prepare: (execution) => prepareBash(execution, api, invocationLog),
       })
-      const run = (command: Context) => call.execute(args, api, command)
+      const run = async (command: Context) => {
+        const result = await call.execute(args, api, command)
+        if (!result.kind && !result.isError) await hints.bash(args.command, api, command)
+        return result
+      }
       try {
         return await untilStopped(run, api, interruptible, context)
       } finally {
-        // A failed or stopped command may still have committed, so record what it made either way.
-        const commits = await madeCommits(log, api.conversationId)
-        if (commits.length)
+        const advisoryCommits = await madeCommits(invocationLog, api.conversationId)
+        if (advisoryCommits.length)
           await api
             .commit(async (tx) => {
-              for (const commit of commits) await host.emit(tx, Committed, commit)
+              for (const commit of advisoryCommits) await host.emit(tx, Committed, commit)
             }, context)
             .catch((error: unknown) =>
-              // Recording is history only; the command's own result must stand.
               console.error('coding-tools: recording commits failed:', error),
             )
       }
@@ -329,12 +567,12 @@ export default function codingTools(host: Pick<ExtensionHost, 'emit'>) {
   })
   return defineExtension({
     name: 'coding-tools',
-    // Each tool keeps its own parameters; the list is only read through the base registration.
+    tasks: [StopBackground],
     tools: [
-      createReadTool({ images }),
-      createWriteTool(),
-      createEditTool(),
-      bashTool,
+      refusingSecretReads(createReadTool({ images: host.images }), host.userHome, hints.read),
+      { ...advisedWrite, callers: ['model'] },
+      { ...withEditAdvice(createEditTool(), hints, host.userHome), callers: ['model'] },
+      tracedBashTool,
     ] as ToolRegistration[],
     wraps: [
       wrapTool(createBashTool(), (bash) => ({

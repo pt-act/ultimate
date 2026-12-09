@@ -8,7 +8,7 @@ import type {
   Run,
   Schedule,
   TriggerEvent,
-} from './types.ts'
+} from './types.shared.ts'
 export type {
   Automation,
   AutomationListItem,
@@ -16,7 +16,8 @@ export type {
   Run,
   Schedule,
   TriggerEvent,
-} from './types.ts'
+} from './types.shared.ts'
+export type { AutomationInput } from '../entries/refs.ts'
 export type Described = { schedule: Schedule; description: string; next: number[] }
 type Id = { id: string }
 /** Available domain event triggers and filter fields. */
@@ -25,11 +26,11 @@ export const EventsAction = actionRef<null, TriggerEvent[]>('automations', 'even
 export const ListAction = actionRef<null, AutomationListItem[]>('automations', 'list')
 /** Flat trigger and action arguments → new automation. */
 export const CreateAction = actionRef<CreateArgs, Automation>('automations', 'create')
-/** Update trigger settings and run profile; an empty agent copies the root agent. */
-export const UpdateAction = actionRef<
-  Id & Partial<Omit<CreateArgs, 'scope' | 'slug' | 'subscribers'>>,
-  Automation
->('automations', 'update')
+/** Update trigger settings, run profile and subscribers (replaced whole); an empty agent copies the root agent. */
+export const UpdateAction = actionRef<Id & Partial<Omit<CreateArgs, 'scope' | 'slug'>>, Automation>(
+  'automations',
+  'update',
+)
 /** Pause a trigger, terminating its script process group if present. */
 export const PauseAction = actionRef<Id, Automation>('automations', 'pause')
 /** Resume a trigger; scripts require an executable run file. */
@@ -62,6 +63,7 @@ export const EscalateAction = actionRef<Id & { reason: string }, Automation>(
   'automations',
   'escalate',
 )
+
 /** A trigger fired; fire is its lifetime count. */
 export const Fired = defineEvent<{ id: string; text: string; fire: number }>('automations.fired')
 /** Supervised executable started. */

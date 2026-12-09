@@ -2,13 +2,23 @@
  * Subagents: conversations delegated to agent definitions, and the standing agents. Other extensions create
  * configured child conversations and open standing agents here; definitions themselves are read with `lib/agents.ts`.
  */
-import type { Context } from '@earendil-works/chord'
+import type { Context } from '@earendil-works/chord/context'
 import { defineDoc } from '@earendil-works/pi-durable'
-import type { ConversationId, EntryId, TaskId, Tx } from '@earendil-works/pi-durable'
+import type {
+  Agent,
+  ConversationId,
+  EntryId,
+  SubmissionRecord,
+  TaskId,
+  Tx,
+} from '@earendil-works/pi-durable'
+import type { ModelRuntime } from '@earendil-works/pi-coding-agent'
+import type { AgentDefinition } from '../../lib/agents.ts'
 import { defineApi } from '../../shared/extension-api.ts'
 import { RunsDoc, StandingDoc } from './refs.ts'
 import type { Run } from './refs.ts'
 import type { createChild } from './children.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
 export { Started, StandingDoc } from './refs.ts'
 
@@ -20,7 +30,6 @@ export const Subagents = defineDoc<{
       conversationId: ConversationId
       agent: string
       background: boolean
-      reported: EntryId[]
     }
   >
   actions: Record<
@@ -31,15 +40,14 @@ export const Subagents = defineDoc<{
       answer?: EntryId
       /**
        * Unset while delivering; then `done`, `unanswered` (stopped by the parent), `interrupted` (stopped in the
-       * child), `failed` (a provider error the watchdog holds, or a delivery error) or `given-up` (the watchdog
-       * reported that provider error instead of retrying it: final).
+       * child) or `failed` (a run failure the `ChildFailures` provider holds, or a delivery error).
        */
       status?: string
     }
   >
 }>({
   kind: 'ultimate.subagents',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -50,7 +58,7 @@ export const Subagents = defineDoc<{
 /** `{ [name]: conversationId }` of the standing agents, on the root conversation. */
 export const Standing = defineDoc<Record<string, ConversationId>>({
   kind: StandingDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -61,7 +69,7 @@ export const Standing = defineDoc<Record<string, ConversationId>>({
 /** `{ [conversationId]: Run }` of the children `subagent start` made, on the root, for the sidebar and call cards. */
 export const Runs = defineDoc<Record<string, Run>>({
   kind: RunsDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -75,7 +83,7 @@ export const Runs = defineDoc<Record<string, Run>>({
  */
 export const Profile = defineDoc<{ definition?: string; adhoc?: true }>({
   kind: 'ultimate.agent-profile',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -91,9 +99,36 @@ export type SubagentsService = {
   /** Create, inside `tx`, a child conversation configured from a definition or as a copy of the parent's agent. */
   createChild: (
     tx: Tx,
-    options: Parameters<typeof createChild>[2],
+    options: Parameters<typeof createChild>[2] & { label: string; title: string },
   ) => ReturnType<typeof createChild>
+  /**
+   * Refresh, inside `tx`, conversation `id` from `definition` (read fresh, e.g. with `agentDefinitions`) over
+   * `parentAgent`: its current tools, extensions and instructions; the model and thinking chosen in it stay unless the
+   * definition pins them.
+   */
+  reconfigure: (
+    tx: Tx,
+    id: ConversationId,
+    options: { definition: AgentDefinition; parentAgent: Agent; modelRuntime: ModelRuntime },
+  ) => Promise<void>
 }
+export type ChildFailuresService = {
+  /** Whether a child input that ended unanswered for `reason` is the provider's to retry or report. */
+  holds(reason: string): boolean
+  /** Whether `input` is a continuation the provider submitted to retry a failed run. */
+  continues(input: SubmissionRecord): boolean
+  /** Inside `tx`, the provider's tasks on `parent` that may still continue `child`, with each one's request ID. */
+  continuations(
+    tx: Tx,
+    parent: ConversationId,
+    child: ConversationId,
+  ): Promise<{ task: TaskId; request: string }[]>
+}
+/**
+ * The extension point that takes over children's failed runs (the watchdog: retries, then a failure card). Without a
+ * provider the reporter tells the parent itself.
+ */
+export const ChildFailures = defineApi<ChildFailuresService>()('subagents.failures')
 /** Child conversations and standing agents; `need` it where delegation is required, else `want` it. */
 export const SubagentsApi = defineApi<SubagentsService>()('subagents')
 export const tier = 'core'

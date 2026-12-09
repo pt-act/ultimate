@@ -1,16 +1,31 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import { onCommit } from '../lib/commits.ts'
+import { parseConversationId, parseEntryId, offsetEntryId } from '../lib/ids.shared.ts'
 import type {
   ConversationId,
+  ConversationDocToken,
   Cursor,
   DocumentWatch,
-  EntryId,
   JsonObject,
   SubmissionId,
   TaskGraph,
 } from '@earendil-works/pi-durable'
-import type { ServerEvents, ConversationSummary, ConfigureRequest } from '../shared/protocol.ts'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { onCommit } from '../lib/commits.ts'
+import { inProcess } from '../lib/errors.shared.ts'
+import type {
+  ServerEvents,
+  ConversationSummary,
+  ConfigureRequest,
+  ReadSpec,
+  SubscriptionsAnswer,
+  SubscriptionsRequest,
+  PresentPage,
+  UiOp,
+} from '../shared/protocol.ts'
+import { createReads } from './reads.ts'
+import type { Reads } from './reads.ts'
 import {
+  HEARTBEAT_MS,
+  MAX_SUBSCRIPTION_BATCH_BYTES,
   UI_REVISION,
   imageMimeTypes,
   maxImageBytes,
@@ -18,22 +33,26 @@ import {
   maxRequestIdLength,
 } from '../shared/protocol.ts'
 import { listModels } from './models.ts'
+import { hostDefault } from '../lib/agents.ts'
 import { expandSkillCommand } from './skills.ts'
 import type { Extensions } from './extensions.ts'
 import { context } from './harness.ts'
 import type { OpenHost, PreparedHost } from './harness.ts'
 import type { createSystem } from './system.ts'
-import { requestSwap } from './supervisor-protocol.ts'
-import { UiState } from './ui-state.ts'
-import type { JsonValue } from '@earendil-works/chord'
+import { UiState, UiWriters } from '../shared/ui-state.ts'
+import type { JsonValue } from '@earendil-works/chord/json'
+import { diffRevisions } from '@earendil-works/chord/delta'
 import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai'
 import { Metadata } from './metadata.ts'
-import { EVENT_LOG_LABEL, emit } from './events.ts'
-import { UserInputEvent } from '../shared/events.ts'
-import { admit, deviceOf } from './request-security.ts'
+import { EVENT_LOG_LABEL, emit, recordNotice, uiChange } from './events.ts'
+import { ChangedEvent, UserInputEvent, writerOf } from '../shared/events.ts'
+import type { Device } from '../shared/events.ts'
+import { admit, deviceOf, sourceOf, writerDevice } from './request-security.ts'
 import type { Access } from './request-security.ts'
+import type { Viewers } from './viewers.ts'
 import { conversationIndex } from './project.ts'
 import { shortTitle } from '../lib/title.ts'
+import { batch, every } from '../lib/timers.shared.ts'
 
 class HttpError extends Error {
   status: number
@@ -53,13 +72,22 @@ export class Events {
 async function body(
   request: IncomingMessage,
   limit = 1024 * 1024,
+  drainLimit = limit,
 ): Promise<Record<string, unknown>> {
   let data = ''
+  let bytes = 0
+  let tooLarge = false
   request.setEncoding('utf8')
   for await (const chunk of request) {
-    data += chunk.toString()
-    if (Buffer.byteLength(data) > limit) throw new HttpError(413, 'Request too large')
+    const piece = chunk.toString()
+    bytes += Buffer.byteLength(piece)
+    if (bytes > limit) {
+      tooLarge = true
+      data = ''
+      if (bytes > drainLimit) throw new HttpError(413, 'Request too large')
+    } else data += piece
   }
+  if (tooLarge) throw new HttpError(413, 'Request too large')
   try {
     const value = JSON.parse(data || '{}')
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error()
@@ -72,17 +100,43 @@ function text(value: unknown, name: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new HttpError(400, `Expected ${name}`)
   return value
 }
-const validUiKey = (key: unknown) =>
-  typeof key === 'string' && key.length <= 200 && /^[A-Za-z0-9_.:-]+$/.test(key)
+const validUiKey = (key: unknown): key is string =>
+  typeof key === 'string' && key.length <= 200 && /^[A-Za-z0-9_.:@+-]+$/.test(key)
+function uiOps(ops: unknown): UiOp[] {
+  if (!Array.isArray(ops)) throw new HttpError(400, 'Invalid UI update')
+  return ops.map((op: unknown) => {
+    if (!op || typeof op !== 'object' || Array.isArray(op))
+      throw new HttpError(400, 'Invalid UI update')
+    const { key, value, who, seq } = op as Record<string, unknown>
+    if (!validUiKey(key)) throw new HttpError(400, 'Invalid UI key')
+    if (key === UI_REVISION) throw new HttpError(400, 'The UI revision is the server’s')
+    if (who !== undefined && who !== 'person' && who !== 'agent' && who !== 'app')
+      throw new HttpError(400, 'Invalid UI writer')
+    if (seq !== undefined && !Number.isSafeInteger(seq))
+      throw new HttpError(400, 'Invalid UI sequence')
+    return { key, value: value as JsonValue | undefined, who, seq: seq as number | undefined }
+  })
+}
+const maxUiWriters = 1000
 const actionPath = /^\/api\/extensions\/([^/]+)\/actions\/([^/]+)$/
-const subscriptionPath = /^\/api\/events\/([0-9a-f-]+)\/(\d+)$/
-/** One open `/api/events` stream: a browser tab's only long-lived request, carrying all its subscriptions. */
+const subscriptionPath = /^\/api\/events\/([0-9a-f-]+)$/
+const presencePath = /^\/api\/events\/([0-9a-f-]+)\/presence$/
+const maxResentSummaryTitleCharacters = 200
+const asSent = (value: unknown) => JSON.parse(JSON.stringify(value)) as JsonValue
+const taskGraphBroadcastIntervalMs = 100
+const liveViewMinimumEntries = 150
+const minReadEveryMs = 250
+const maxReadEveryMs = 24 * 60 * 60_000
+type StreamUniqueSubscriptionId = number
+
 interface Connection {
   send: ReturnType<typeof eventStream>['send']
-  subscriptions: Map<number, () => Promise<void>>
-  /** Subscriptions closed before they were open, so an open that arrives after its close is not started. */
-  closed: Set<number>
+  device: Device
+  subscriptions: Map<StreamUniqueSubscriptionId, () => Promise<void>>
+  queue: Promise<void>
   ended: boolean
+  presence?: { visible: boolean }
+  viewer?: string
 }
 function reply(response: ServerResponse, status: number, data: unknown) {
   response.writeHead(status, { 'Content-Type': 'application/json' })
@@ -95,10 +149,6 @@ function failed(response: ServerResponse, error: unknown) {
     })
   else response.destroy()
 }
-/**
- * Start a server-sent event stream; `end` stops its heartbeat and closes it. An event of a subscription carries its id
- * on its first data line.
- */
 function eventStream(response: ServerResponse) {
   response.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -107,69 +157,115 @@ function eventStream(response: ServerResponse) {
     'X-Accel-Buffering': 'no',
   })
   response.write('retry: 500\n\n')
-  const heartbeat = setInterval(() => {
-    if (!response.destroyed) response.write(': heartbeat\n\n')
-  }, 15000)
+  const send = (name: keyof ServerEvents, data: ServerEvents[keyof ServerEvents], sub?: number) => {
+    if (!response.destroyed)
+      response.write(
+        `event: ${name}\n${sub === undefined ? '' : `data: ${sub}\n`}data: ${JSON.stringify(data)}\n\n`,
+      )
+  }
+  const stopHeartbeat = every(HEARTBEAT_MS, () => send('heartbeat', {}))
   return {
-    send: (name: keyof ServerEvents, data: ServerEvents[keyof ServerEvents], sub?: number) => {
-      if (!response.destroyed)
-        response.write(
-          `event: ${name}\n${sub === undefined ? '' : `data: ${sub}\n`}data: ${JSON.stringify(data)}\n\n`,
-        )
-    },
+    send,
     end: () => {
-      clearInterval(heartbeat)
+      stopHeartbeat()
       response.end()
     },
   }
 }
-/** `POST /api/extensions/:name/actions/:action`: answers `{ result }`, or the action's error message. */
+const browserRequest = (request: IncomingMessage) =>
+  request.headers['sec-fetch-site'] === 'same-origin' ||
+  (request.headers['sec-fetch-site'] === undefined && !!request.headers.origin)
+const validConversationId = (id: unknown) =>
+  id === undefined || (typeof id === 'number' && Number.isSafeInteger(id) && id >= 1)
+const argsOf = (data: Record<string, unknown>) =>
+  (Object.hasOwn(data, 'args') ? data.args : null) as JsonValue
+const readInterval = (againAfterMs: unknown) =>
+  typeof againAfterMs === 'number' && Number.isFinite(againAfterMs)
+    ? Math.min(maxReadEveryMs, Math.max(minReadEveryMs, againAfterMs))
+    : undefined
+function readSpec(value: unknown): ReadSpec {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    throw new HttpError(400, 'Invalid read')
+  const read = value as Record<string, unknown>
+  const { extension, action, conversation } = read
+  if (typeof extension !== 'string' || typeof action !== 'string')
+    throw new HttpError(400, 'Invalid read')
+  if (!validConversationId(conversation)) throw new HttpError(400, 'Invalid conversation id')
+  return {
+    extension,
+    action,
+    args: argsOf(read),
+    ...(conversation === undefined ? {} : { conversation: conversation as number }),
+  }
+}
 async function runAction(
   request: IncomingMessage,
   response: ServerResponse,
   extensions: Extensions,
+  reads: Reads,
   [, name, key]: RegExpExecArray,
   data: Record<string, unknown>,
 ) {
-  // Positive check: a browser request must say it is same-origin, and a client that sends no fetch metadata (curl,
-  // an agent) must at least carry an Origin. `admit()` already refuses these; this one keeps refusing if it is
-  // relaxed, instead of passing everything that carries an Origin.
-  if (
-    request.headers['sec-fetch-site'] !== 'same-origin' &&
-    request.headers['sec-fetch-site'] !== undefined
-  )
-    throw new HttpError(403, 'Extension actions require a same-origin request')
-  if (request.headers['sec-fetch-site'] === undefined && !request.headers.origin)
-    throw new HttpError(403, 'Extension actions require a browser request')
-  if (!extensions.action(name, key)) throw new HttpError(404, 'Unknown extension action')
-  const id = data.conversationId
-  if (id !== undefined && (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1))
-    throw new HttpError(400, 'Invalid conversation id')
+  if (!browserRequest(request)) {
+    const { error, rev } = reads.refused(403, 'Extension actions require a browser request')
+    reply(response, 403, { error, rev })
+    return
+  }
+  const id = data.conversationId as number | undefined
+  if (!validConversationId(id)) {
+    const { error, rev } = reads.refused(400, 'Invalid conversation id')
+    reply(response, 400, { error, rev })
+    return
+  }
+  const args = argsOf(data)
+  const { rev, publish } = reads.answering({
+    extension: name,
+    action: key,
+    args,
+    ...(id === undefined ? {} : { conversation: id }),
+  })
+  if (!extensions.action(name, key)) {
+    const error = extensions.actionError(name, key)
+    const current = publish({ error, status: 404 })
+    reply(response, 404, {
+      error,
+      rev,
+      ...(current ? {} : { superseded: true }),
+    })
+    return
+  }
   const controller = new AbortController()
   const cancel = () => {
     if (!response.writableEnded) controller.abort()
   }
   response.once('close', cancel)
   try {
-    // Missing args mean none, so `curl -d '{}'` and agents can call argument-free actions.
-    const args = (Object.hasOwn(data, 'args') ? data.args : {}) as JsonValue
     const result = await extensions.invoke(
       name,
       key,
       args,
       controller.signal,
-      id,
+      id === undefined ? undefined : parseConversationId(id),
       'ui',
-      deviceOf(request.headers),
+      writerDevice(request.headers),
+      sourceOf(request.headers),
     )
-    reply(response, 200, { result })
+    const current = publish({ result: result ?? null })
+    reply(response, 200, { result, rev, ...(current ? {} : { superseded: true }) })
   } catch (error) {
-    // An aborted action is the client leaving (a newer call, an unmount), not a fault.
-    if (!controller.signal.aborted && (error as Error)?.name !== 'AbortError')
-      console.error(`Extension action ${name}/${key}:`, error)
-    // The message is the action author's; the UI shows it, so a setup problem can say what is missing.
-    const message = error instanceof Error ? error.message : String(error)
-    reply(response, 500, { error: message.slice(0, 500) })
+    const clientLeft = controller.signal.aborted
+    const aborted = clientLeft || (error as Error)?.name === 'AbortError'
+    if (!aborted) console.error(`Extension action ${name}/${key}:`, error)
+    const userFacingActionError = (error instanceof Error ? error.message : String(error)).slice(
+      0,
+      500,
+    )
+    const current = clientLeft ? true : publish({ error: userFacingActionError, status: 500 })
+    reply(response, 500, {
+      error: userFacingActionError,
+      rev,
+      ...(current ? {} : { superseded: true }),
+    })
   } finally {
     response.off('close', cancel)
   }
@@ -182,35 +278,52 @@ export async function createApi(
   system: Awaited<ReturnType<typeof createSystem>>,
   extensions: Extensions,
   access: Access,
+  viewers: Viewers,
+  pageConnected: () => void,
 ) {
   const { harness, root } = opened
   const streams = new Set<() => Promise<void>>()
   const connections = new Map<string, Connection>()
-  // The live task graph, kept current synchronously as commits are adopted; its changes are sent at most every 100 ms.
+  const reads = createReads(async (spec, signal) => {
+    if (!extensions.action(spec.extension, spec.action))
+      throw new HttpError(404, extensions.actionError(spec.extension, spec.action))
+    return await extensions.invoke(
+      spec.extension,
+      spec.action,
+      spec.args,
+      signal,
+      spec.conversation === undefined ? undefined : parseConversationId(spec.conversation),
+      'ui',
+      undefined,
+      { source: 'app' },
+    )
+  })
   let onGraph = () => {}
-  // A change can arrive before the observation resolves; it is newer than the observation's value.
-  const latest: { tasks?: TaskGraph } = {}
+  const latestCommitGraph: { tasks?: TaskGraph } = {}
   const graph = await harness.observeTaskGraph(
     {
       advance: (call) => {
         if (call.kind !== 'value') return
-        latest.tasks = call.value
+        latestCommitGraph.tasks = call.value
         onGraph()
       },
       end: () => {},
     },
     context,
   )
-  latest.tasks ??= graph.value
-  const tasks = () => latest.tasks!
-  let timer: ReturnType<typeof setTimeout> | undefined
+  latestCommitGraph.tasks ??= graph.value
+  const tasks = () => latestCommitGraph.tasks!
+  let sentTasks = asSent(tasks()) as unknown as TaskGraph
   let closed = false
   let summaries: ConversationSummary[] = []
   const projectIndex = conversationIndex(host.home)
-  const indexListener: Parameters<typeof events.listeners.add>[0] = (name, data) => {
-    if (name === 'conversations') projectIndex.update(data as ConversationSummary[])
+  function publishSummaries(next: ConversationSummary[]) {
+    const ops = diffRevisions(asSent(summaries), asSent(next))
+    if (!ops.length) return
+    summaries = next
+    projectIndex.update(summaries)
+    events.emit('conversationsOps', ops)
   }
-  events.listeners.add(indexListener)
   let refreshing = Promise.resolve()
   async function refreshConversations(ids?: Set<ConversationId>) {
     const records = await harness.commit(async (tx) => {
@@ -233,65 +346,61 @@ export async function createApi(
       if (!conversation) continue
       const agent = await conversation.agent(context)
       const metadata = await harness.snapshot(Metadata, record.id, context)
-      // Every list the user sees (sidebar, search, @ultimate, the cloud front page) comes from these summaries.
       if (metadata?.label === EVENT_LOG_LABEL) continue
-      // Older subagents were titled with their whole prompt; every switch resends this list, so long titles are cut.
       const full = metadata?.title ?? metadata?.inputTitle
-      const title = full && full.length > 200 ? shortTitle(full, 200) : full
+      const title =
+        full && full.length > maxResentSummaryTitleCharacters
+          ? shortTitle(full, maxResentSummaryTitleCharacters)
+          : full
       refreshed.push({
         id: record.id,
         ...(record.owner ? { parentConversationId: record.owner.conversationId } : {}),
         ...(!record.owner && record.parent ? { branchOf: record.parent } : {}),
+        ...(record.parent ? { forkOf: record.parent } : {}),
         ...(record.owner ? { ownerTaskId: record.owner.taskId } : {}),
         ...(metadata?.label ? { label: metadata.label } : {}),
+        ...(metadata?.external ? { external: metadata.external } : {}),
         ...(title ? { title } : {}),
         cwd: agent.cwd,
         ...(metadata?.inputAt === undefined ? {} : { inputAt: metadata.inputAt }),
         ...(metadata?.answerAt === undefined ? {} : { answerAt: metadata.answerAt }),
       })
     }
-    // Merged into the current list with busy from the current graph, so updates made during the awaits above survive.
-    const next = ids ? [...summaries] : []
+    const summariesIncludingConcurrentUpdates = ids ? [...summaries] : []
     for (const fresh of refreshed) {
       const summary = {
         ...fresh,
-        busy: Object.values(tasks().tasks).some(
+        busy: Object.values(sentTasks.tasks).some(
           (task) => task.conversationId === fresh.id && !task.background,
         ),
       }
-      const index = next.findIndex((item) => item.id === summary.id)
-      if (index < 0) next.push(summary)
-      else next[index] = summary
+      const index = summariesIncludingConcurrentUpdates.findIndex((item) => item.id === summary.id)
+      if (index < 0) summariesIncludingConcurrentUpdates.push(summary)
+      else summariesIncludingConcurrentUpdates[index] = summary
     }
-    if (JSON.stringify(next) !== JSON.stringify(summaries)) {
-      summaries = next
-      events.emit('conversations', summaries)
+    publishSummaries(summariesIncludingConcurrentUpdates)
+  }
+  const scheduleGraph = batch(taskGraphBroadcastIntervalMs, () => {
+    const next = asSent(tasks()) as unknown as TaskGraph
+    const ops = diffRevisions(sentTasks as unknown as JsonValue, next as unknown as JsonValue)
+    if (ops.length) {
+      sentTasks = next
+      events.emit('tasksOps', ops)
+      publishSummaries(
+        summaries.map((summary) => ({
+          ...summary,
+          busy: Object.values(next.tasks).some(
+            (task) => task.conversationId === summary.id && !task.background,
+          ),
+        })),
+      )
     }
+  })
+  onGraph = () => {
+    if (!closed) scheduleGraph()
   }
   await refreshConversations()
   projectIndex.update(summaries)
-  let lastGraph = JSON.stringify(tasks())
-  onGraph = () => {
-    if (closed || timer) return
-    timer = setTimeout(() => {
-      timer = undefined
-      const graphJson = JSON.stringify(tasks())
-      if (graphJson !== lastGraph) {
-        lastGraph = graphJson
-        events.emit('tasks', tasks())
-        const next = summaries.map((summary) => ({
-          ...summary,
-          busy: Object.values(tasks().tasks).some(
-            (task) => task.conversationId === summary.id && !task.background,
-          ),
-        }))
-        if (JSON.stringify(next) !== JSON.stringify(summaries)) {
-          summaries = next
-          events.emit('conversations', summaries)
-        }
-      }
-    }, 100)
-  }
   const unsubscribe = onCommit(harness, (publication) => {
     if (closed) return
     const ids = new Set<ConversationId>()
@@ -311,54 +420,64 @@ export async function createApi(
     refreshing = refreshing
       .then(() => refreshConversations(ids))
       .catch(() =>
-        events.emit('notice', { level: 'error', message: 'Could not refresh conversation list' }),
+        recordNotice(() => harness, {
+          extension: 'core',
+          level: 'error',
+          message: 'Could not refresh conversation list',
+        }),
       )
   })
-  /** Open the tab's stream: its id, then the state every tab shares, then whatever it subscribes. */
   async function stream(request: IncomingMessage, response: ServerResponse) {
     const ui = await harness.watchDoc(UiState, root.id, context)
     const sse = eventStream(response)
     const id = crypto.randomUUID()
+    const device = deviceOf(request.headers)
     const connection: Connection = {
       send: sse.send,
+      device,
       subscriptions: new Map(),
-      closed: new Set(),
+      queue: Promise.resolve(),
       ended: false,
     }
     connections.set(id, connection)
+    pageConnected()
     const { send } = sse
-    send('stream', { id })
+    const { login } = device
+    send('stream', { id, ...(login ? { login } : {}) })
+    sendViewer(connection)
+    send('pages', presentPages())
     send('system', system.current())
     send('conversations', summaries)
     send('ui', { value: ui!.value })
     ui!.start(async (call) => {
       if (call.kind === 'value') send('uiOps', { ops: call.ops })
     })
-    send('tasks', tasks())
+    send('tasks', sentTasks)
     events.listeners.add(send)
     const stop = async () => {
       if (connection.ended) return
       connection.ended = true
       connections.delete(id)
       events.listeners.delete(send)
+      if (connection.presence) events.emit('pages', presentPages())
       streams.delete(stop)
-      await ui!.stop()
-      await Promise.all([...connection.subscriptions.values()].map((close) => close()))
       sse.end()
+      const established = [...connection.subscriptions.values()]
+      connection.subscriptions.clear()
+      await Promise.all([ui!.stop(), ...established.map((close) => close())])
     }
     streams.add(stop)
     response.on('close', () => {
-      void stop().catch((error: unknown) => console.error('Stopping event stream failed:', error))
+      inProcess(
+        'the HTTP event stream closes with this process',
+        stop().catch((error: unknown) => console.error('Stopping event stream failed:', error)),
+      )
     })
     if (request.destroyed || response.destroyed) await stop()
   }
-  /**
-   * Stream a conversation's view (when `view`) and documents on `connection` as subscription `sub`: snapshots first,
-   * then ops. Its id is the client's; an id is never reused, so its events never mix with a replaced subscription's.
-   */
   async function subscribe(
     connection: Connection,
-    sub: number,
+    streamUniqueId: StreamUniqueSubscriptionId,
     id: ConversationId,
     kinds: string[],
     withView: boolean,
@@ -366,9 +485,21 @@ export async function createApi(
     const conversation = await harness.conversation(id, context)
     if (!conversation) throw new HttpError(404, 'Unknown conversation')
     const docs: { kind: string; watch: DocumentWatch<JsonObject> }[] = []
+    const absent = new Map<string, ConversationDocToken<JsonObject>>()
+    const created = new Set<string>()
     const unknown: string[] = []
     const watches: { stop(): Promise<unknown> }[] = []
+    let delivered = false
+    let stopped = false
+    const stopNoticingCreations = onCommit(harness, (publication) => {
+      for (const change of publication.changes)
+        if (change.type === 'document' && change.kind === 'change' && change.conversationId === id)
+          created.add(change.record.kind)
+      if (delivered && created.size) queueMicrotask(followCreatedDocs)
+    })
     const stop = async () => {
+      stopped = true
+      stopNoticingCreations()
       await Promise.all(watches.map((watch) => watch.stop()))
     }
     let live: Awaited<ReturnType<typeof conversation.watch>> | undefined
@@ -379,67 +510,143 @@ export async function createApi(
           unknown.push(kind)
           continue
         }
-        await conversation.commit(async (tx) => {
-          await tx.doc(token, id)
-        }, context)
         const watch = await harness.watchDoc(token, id, context)
         if (watch) {
           docs.push({ kind, watch })
           watches.push(watch)
-        }
+        } else absent.set(kind, token)
       }
+      if (!absent.size) stopNoticingCreations()
       if (withView) {
-        // Pi's window: the newest 150 entries, growing to 300 before its oldest leave; `/history` pages the rest.
-        live = await conversation.watch(context, { min: 150 })
+        live = await conversation.watch(context, { min: liveViewMinimumEntries })
         watches.push(live)
       }
     } catch (error) {
       await stop()
       throw error
     }
-    // The stream ended, or the client closed or reused this id, while its watches opened.
-    if (connection.ended || connection.closed.has(sub) || connection.subscriptions.has(sub)) {
+    if (connection.ended || connection.subscriptions.has(streamUniqueId)) {
       await stop()
       return
     }
-    connection.subscriptions.set(sub, stop)
+    connection.subscriptions.set(streamUniqueId, stop)
     const send = <K extends keyof ServerEvents>(name: K, data: ServerEvents[K]) =>
-      connection.send(name, data, sub)
+      connection.send(name, data, streamUniqueId)
     for (const kind of unknown)
       connection.send('notice', {
         level: 'warning',
         message: `Unknown extension document: ${kind}`,
       })
-    if (live) {
-      send('view', live.value)
-      live.start(async (call) => {
-        if (call.kind === 'value') send('ops', call.ops)
+    function deliverSnapshotsThenOps() {
+      if (live) {
+        send('view', live.value)
+        live.start(async (call) => {
+          if (call.kind === 'value') send('ops', call.ops)
+        })
+      }
+      for (const doc of docs) follow(doc.kind, doc.watch)
+      for (const [kind, token] of absent) send('doc', { kind, value: token.definition.initial() })
+    }
+    function follow(kind: string, watch: DocumentWatch<JsonObject>) {
+      send('doc', { kind, value: watch.value })
+      watch.start(async (call) => {
+        if (call.kind === 'value') send('docOps', { kind, ops: call.ops })
       })
     }
-    for (const doc of docs) {
-      send('doc', { kind: doc.kind, value: doc.watch.value })
-      doc.watch.start(async (call) => {
-        if (call.kind === 'value') send('docOps', { kind: doc.kind, ops: call.ops })
-      })
+    function followCreatedDocs() {
+      if (stopped) return
+      for (const kind of created) {
+        const token = absent.get(kind)
+        if (!token) continue
+        absent.delete(kind)
+        inProcess(
+          'a document watch belongs to this event stream',
+          harness
+            .watchDoc(token, id, context)
+            .then(async (watch) => {
+              if (!watch) absent.set(kind, token)
+              else if (stopped) await watch.stop()
+              else {
+                watches.push(watch)
+                follow(kind, watch)
+              }
+              if (!absent.size) stopNoticingCreations()
+            })
+            .catch((error: unknown) =>
+              connection.send('notice', {
+                level: 'error',
+                message: `Could not watch ${kind}: ${String(error)}`,
+              }),
+            ),
+        )
+      }
+      created.clear()
     }
+    try {
+      deliverSnapshotsThenOps()
+      delivered = true
+      followCreatedDocs()
+    } catch (error) {
+      connection.subscriptions.delete(streamUniqueId)
+      await stop()
+      throw error
+    }
+  }
+  function subscribeRead(
+    connection: Connection,
+    streamUniqueId: StreamUniqueSubscriptionId,
+    spec: ReadSpec,
+    againAfterMs: number | undefined,
+    fromBrowser: boolean,
+  ) {
+    if (connection.ended || connection.subscriptions.has(streamUniqueId)) return
+    const send = (event: ServerEvents['read']) => connection.send('read', event, streamUniqueId)
+    if (!fromBrowser) {
+      send(reads.refused(403, 'Extension actions require a browser request'))
+      connection.subscriptions.set(streamUniqueId, async () => {})
+      return
+    }
+    const stop = reads.subscribe(spec, againAfterMs, send)
+    connection.subscriptions.set(streamUniqueId, async () => stop())
+  }
+  function presentPages(): PresentPage[] {
+    return [...connections.values()].flatMap(({ presence, device, viewer }) => {
+      if (!presence) return []
+      return [
+        {
+          ...(viewer === undefined ? {} : { viewer }),
+          ...(device.login ? { login: device.login } : {}),
+          device: device.device,
+          visible: presence.visible,
+        },
+      ]
+    })
+  }
+  function sendViewer(connection: Connection) {
+    const viewer = viewers.of(connection.device)
+    connection.viewer = viewer
+    connection.send('viewer', viewer === undefined ? {} : { viewer })
   }
   function conversationParam(value: unknown) {
     const id = value === undefined ? root.id : Number(value)
     if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'Invalid conversation id')
-    return id as ConversationId
+    return parseConversationId(id)
   }
   return {
     conversations() {
       return summaries
     },
-    /** Open browser tabs: each holds one event stream. */
     pages: () => connections.size,
+    viewersChanged() {
+      for (const connection of connections.values()) sendViewer(connection)
+      events.emit('pages', presentPages())
+    },
+    reads: () => reads.size(),
     async handle(request: IncomingMessage, response: ServerResponse) {
       const url = new URL(request.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/api/')) return false
       const json = (status: number, data: unknown) => reply(response, status, data)
       try {
-        // Local-only does not mean safe from cross-origin browser requests.
         if (
           !(await admit(request, new URL(system.current().process.url).port || '80', access.rules))
         )
@@ -448,53 +655,118 @@ export async function createApi(
           await stream(request, response)
           return true
         }
-        const subscription = subscriptionPath.exec(url.pathname)
-        if (subscription && (request.method === 'POST' || request.method === 'DELETE')) {
-          const connection = connections.get(subscription[1])
+        const presence = presencePath.exec(url.pathname)
+        if (presence && request.method === 'POST') {
+          const connection = connections.get(presence[1])
           if (!connection) throw new HttpError(410, 'Event stream ended')
-          const sub = Number(subscription[2])
-          if (request.method === 'DELETE') {
-            const close = connection.subscriptions.get(sub)
-            connection.subscriptions.delete(sub)
-            // Not open (yet): its POST, still opening or not arrived, must not start it.
-            if (close) await close()
-            else connection.closed.add(sub)
-          } else {
-            const data = await body(request)
-            const docs = data.docs ?? []
-            if (!Array.isArray(docs) || !docs.every((kind) => typeof kind === 'string'))
-              throw new HttpError(400, 'Invalid document kinds')
-            await subscribe(
-              connection,
-              sub,
-              conversationParam(data.conversation),
-              docs,
-              data.view !== false,
-            )
+          const { visible } = await body(request, 1024)
+          if (typeof visible !== 'boolean') throw new HttpError(400, 'Invalid presence')
+          if (connection.presence?.visible !== visible) {
+            connection.presence = { visible }
+            events.emit('pages', presentPages())
           }
           json(200, { ok: true })
           return true
         }
+        const subscription = subscriptionPath.exec(url.pathname)
+        if (subscription && request.method === 'POST') {
+          const connection = connections.get(subscription[1])
+          if (!connection) throw new HttpError(410, 'Event stream ended')
+          const data: Partial<Record<keyof SubscriptionsRequest, unknown>> = await body(
+            request,
+            MAX_SUBSCRIPTION_BATCH_BYTES,
+            MAX_SUBSCRIPTION_BATCH_BYTES * 4,
+          )
+          const opens = data.subscribe ?? []
+          const closes = data.unsubscribe ?? []
+          if (
+            !Array.isArray(opens) ||
+            !Array.isArray(closes) ||
+            !closes.every(Number.isSafeInteger)
+          )
+            throw new HttpError(400, 'Invalid subscriptions')
+          const closing = new Set(closes as number[])
+          const specs = opens
+            .map((item: unknown) => {
+              if (typeof item !== 'object' || item === null || Array.isArray(item))
+                throw new HttpError(400, 'Invalid subscription')
+              const spec = item as Record<string, unknown>
+              if (!Number.isSafeInteger(spec.sub))
+                throw new HttpError(400, 'Invalid subscription id')
+              return spec as Record<string, unknown> & { sub: number }
+            })
+            .filter(({ sub }) => !closing.has(sub))
+          const run = connection.queue.then(async () => {
+            if (connection.ended) throw new HttpError(410, 'Event stream ended')
+            const refused: Record<number, number> = {}
+            const keepsSharedReadsRunning = specs.filter((spec) => spec.read !== undefined)
+            for (const spec of keepsSharedReadsRunning)
+              try {
+                subscribeRead(
+                  connection,
+                  spec.sub,
+                  readSpec(spec.read),
+                  readInterval(spec.every),
+                  browserRequest(request),
+                )
+              } catch (error) {
+                refused[spec.sub] = error instanceof HttpError ? error.status : 500
+              }
+            for (const sub of closing) {
+              const close = connection.subscriptions.get(sub)
+              connection.subscriptions.delete(sub)
+              if (close) await close()
+            }
+            await Promise.all(
+              specs
+                .filter((spec) => spec.read === undefined)
+                .map(async (spec) => {
+                  try {
+                    const docs = spec.docs ?? []
+                    if (!Array.isArray(docs) || !docs.every((kind) => typeof kind === 'string'))
+                      throw new HttpError(400, 'Invalid document kinds')
+                    const conversation = conversationParam(spec.conversation)
+                    await subscribe(connection, spec.sub, conversation, docs, spec.view !== false)
+                  } catch (error) {
+                    if (!(error instanceof HttpError))
+                      console.error(`Subscribing to ${JSON.stringify(spec)} failed:`, error)
+                    refused[spec.sub] = error instanceof HttpError ? error.status : 500
+                  }
+                }),
+            )
+            return refused
+          })
+          connection.queue = run.then(
+            () => undefined,
+            () => undefined,
+          )
+          json(200, { ok: true, refused: await run } satisfies SubscriptionsAnswer)
+          return true
+        }
         const history = /^\/api\/conversations\/(\d+)\/history$/.exec(url.pathname)
         if (request.method === 'GET' && history) {
-          const id = Number(history[1])
-          const before = Number(url.searchParams.get('before'))
-          // `after` bounds the page from below, so a reveal reads down to one entry in large pages.
-          const after = url.searchParams.has('after') ? Number(url.searchParams.get('after')) : 0
+          const id = parseConversationId(Number(history[1]))
+          const before = parseEntryId(Number(url.searchParams.get('before')))
+          const revealLowerBoundEntryId = parseEntryId(
+            url.searchParams.has('after') ? Number(url.searchParams.get('after')) : 0,
+          )
           if (
             !Number.isSafeInteger(id) ||
             id < 1 ||
             !Number.isSafeInteger(before) ||
             before < 1 ||
-            !Number.isSafeInteger(after) ||
-            after < 0
+            !Number.isSafeInteger(revealLowerBoundEntryId) ||
+            revealLowerBoundEntryId < 0
           )
             throw new HttpError(400, 'Invalid history cursor or conversation id')
-          const conversation = await harness.conversation(id as ConversationId, context)
+          const conversation = await harness.conversation(id, context)
           if (!conversation) throw new HttpError(404, 'Unknown conversation')
-          const size = after ? 512 : 64
+          const size = revealLowerBoundEntryId ? 512 : 64
           const page = await conversation.entries(
-            { maxEntryId: (before - 1) as EntryId, ...(after && { minEntryId: after as EntryId }) },
+            {
+              maxEntryId: offsetEntryId(before, -1),
+              ...(revealLowerBoundEntryId && { minEntryId: revealLowerBoundEntryId }),
+            },
             size + 1,
             undefined,
             context,
@@ -512,58 +784,84 @@ export async function createApi(
         }
         if (request.method !== 'POST') throw new HttpError(404, 'Unknown endpoint')
         const action = actionPath.exec(url.pathname)
-        // Submissions carry images and actions can carry media (a voice recording); other commands stay small.
-        const data = await body(
-          request,
-          action || /^\/api\/conversations\/\d+\/submit$/.test(url.pathname)
-            ? 12 * 1024 * 1024
-            : undefined,
-        )
+        const mayCarryMedia = action || /^\/api\/conversations\/\d+\/submit$/.test(url.pathname)
+        const mediaBodyLimitBytes = 12 * 1024 * 1024
+        const data = await body(request, mayCarryMedia ? mediaBodyLimitBytes : undefined)
         if (action) {
-          await runAction(request, response, extensions, action, data)
+          await runAction(request, response, extensions, reads, action, data)
           return true
         }
         if (url.pathname === '/api/ui') {
-          const set = data.set === undefined ? {} : data.set
-          const remove = data.delete === undefined ? [] : data.delete
-          if (!set || typeof set !== 'object' || Array.isArray(set) || !Array.isArray(remove))
-            throw new HttpError(400, 'Invalid UI update')
-          if (!Object.keys(set).every(validUiKey) || !remove.every(validUiKey))
-            throw new HttpError(400, 'Invalid UI key')
-          if (UI_REVISION in set || remove.includes(UI_REVISION))
-            throw new HttpError(400, 'The UI revision is the server’s')
+          const { tab } = data
+          const requested = uiOps(data.ops)
+          if (new Set(requested.map(({ key }) => key)).size > maxUiWriters)
+            throw new HttpError(413, 'Too many UI keys in one write')
+          if (tab !== undefined && (typeof tab !== 'string' || tab.length > 64))
+            throw new HttpError(400, 'Invalid UI tab')
+          const by = { ...sourceOf(request.headers), ...deviceOf(request.headers) }
           const rev = await root.commit(async (tx) => {
+            const writers = await tx.doc(UiWriters, root.id)
+            const ops = requested.filter(({ key, seq }) => {
+              if (tab === undefined || seq === undefined) return true
+              const writer = `${tab} ${key}`
+              if ((writers[writer] ?? -Infinity) >= seq) return false
+              delete writers[writer]
+              writers[writer] = seq
+              return true
+            })
+            const writtenNow = new Set(requested.map(({ key }) => `${tab} ${key}`))
+            const older = Object.keys(writers).filter((writer) => !writtenNow.has(writer))
+            const overCap = Object.keys(writers).length - maxUiWriters
+            for (const writer of older.slice(0, Math.max(0, overCap))) delete writers[writer]
             const value = await tx.doc(UiState, root.id)
-            const next = { ...value, ...(set as Record<string, JsonValue>) }
-            for (const key of remove) delete next[key]
+            const written = new Map<string, JsonValue | undefined>()
+            const stored = (key: string) =>
+              written.has(key)
+                ? written.get(key)
+                : Object.hasOwn(value, key)
+                  ? value[key]
+                  : undefined
+            const changes = ops.map(({ key, value: after, who }) => {
+              const change = uiChange(who ? { ...by, source: who } : by, {
+                key,
+                value: after,
+                previous: stored(key),
+              })
+              written.set(key, after)
+              return change
+            })
+            const next = { ...value, ...Object.fromEntries(written) }
+            for (const [key, item] of written) if (item === undefined) delete next[key]
             if (Buffer.byteLength(JSON.stringify(next)) > 256 * 1024)
               throw new HttpError(413, 'UI state too large')
-            for (const [key, item] of Object.entries(set)) value[key] = item as JsonValue
-            for (const key of remove) delete value[key]
-            // Counted in the write's own commit, so a client knows which stream snapshot first carries it.
+            for (const change of changes) if (change) await emit(tx, ChangedEvent, change)
+            for (const [key, item] of written)
+              if (item === undefined) delete value[key]
+              else value[key] = item
             const previous = value[UI_REVISION]
-            const counted = (typeof previous === 'number' ? previous : 0) + 1
-            value[UI_REVISION] = counted
-            return counted
+            const revisionInSameCommit = (typeof previous === 'number' ? previous : 0) + 1
+            value[UI_REVISION] = revisionInSameCommit
+            return revisionInSameCommit
           }, context)
           json(200, { ok: true, rev })
           return true
         }
         if (url.pathname === '/api/restart') {
-          const error = await requestSwap(async (generation) => {
-            json(202, { ok: true, generation })
-          }, host.build())
+          const error =
+            (await extensions.restartRefusal()) ??
+            (await host.restart(async (generation) => {
+              json(202, { ok: true, generation })
+            }))
           if (!response.writableEnded) json(500, { ok: false, error })
           return true
         }
         if (url.pathname === '/api/conversations') {
           const cwd = data.cwd === undefined ? host.projectRoot : text(data.cwd, 'cwd')
           const title = data.title === undefined ? undefined : text(data.title, 'title')
-          const agent = await root.agent(context)
           const created = await harness.createConversation(
             {
               ownership: { kind: 'ownerless' },
-              agent: { cwd, model: agent.model, thinkingLevel: agent.thinkingLevel },
+              agent: { cwd, ...(await hostDefault(host)) },
             },
             context,
           )
@@ -601,7 +899,7 @@ export async function createApi(
         )
         if (match) {
           const conversation = await harness.conversation(
-            Number(match[1]) as ConversationId,
+            parseConversationId(Number(match[1])),
             context,
           )
           if (!conversation) throw new HttpError(404, 'Unknown conversation')
@@ -645,7 +943,6 @@ export async function createApi(
               })
               if (!data.text.trim() && !blocks.length)
                 throw new HttpError(400, 'Expected text or images')
-              // `/skill:name args` sends the skill's instructions with the request, as Pi does.
               const expanded = data.text.startsWith('/skill:')
                 ? expandSkillCommand(
                     data.text,
@@ -658,35 +955,45 @@ export async function createApi(
                     ...blocks,
                   ]
                 : expanded
-              // A resend after a lost response carries the same id, so it answers with the original submission
-              // instead of admitting the message twice. Pi records the id in the admission transaction itself.
+              const device = writerDevice(request.headers)
+              const person = sourceOf(request.headers).source === 'person'
               const submission = await conversation.submit(
                 {
                   type: 'input',
                   content,
                   whenBusy: data.whenBusy,
                   ...(data.requestId === undefined ? {} : { requestId: data.requestId }),
+                  // Pi upstream: @earendil-works/pi-durable@1.8.0 — patched to let a `pi.user` input entry carry data.
+                  ...(person
+                    ? {
+                        entry: {
+                          kind: 'pi.user',
+                          data: {
+                            ...writerOf(device),
+                            ...(expanded === data.text ? {} : { typed: data.text }),
+                          },
+                        },
+                      }
+                    : {}),
                 },
                 context,
               )
-              // Pi admits the input in a commit with no hook for steers and follow-ups, so the event commits right
-              // after it: a crash in between loses the event, never the input.
-              const admitted = await submission.status(context)
+              const inputAlreadyCommitted = await submission.status(context)
               await harness.commit(
                 (tx) =>
                   emit(tx, UserInputEvent, {
                     conversation: conversation.id,
                     kind:
-                      admitted.status !== 'queued'
+                      inputAlreadyCommitted.status !== 'queued'
                         ? 'prompt'
                         : data.whenBusy === 'steer'
                           ? 'steer'
                           : 'follow-up',
-                    ...(admitted.entry === undefined
+                    ...(inputAlreadyCommitted.entry === undefined
                       ? { submission: submission.id }
-                      : { entry: admitted.entry }),
+                      : { entry: inputAlreadyCommitted.entry }),
                     length,
-                    ...deviceOf(request.headers),
+                    ...device,
                   }),
                 context,
               )
@@ -694,18 +1001,19 @@ export async function createApi(
               break
             }
             case 'abort': {
-              // Stop aborts the conversation's own tasks (each cascades to the work it owns) instead of calling
-              // Conversation.abort(), which also withdraws queued inputs: queued follow-ups stay, and Pi places them
-              // with the next input, ahead of it. Repeated, since a run ending meanwhile starts the next with them.
-              for (;;) {
-                const own = (await harness.inspect(context)).tasks.filter(
+              if ((await harness.snapshot(Metadata, conversation.id, context))?.external)
+                throw new HttpError(409, 'Stop Antigravity with its own Stop button or Esc')
+              abortUntilIdle: for (;;) {
+                const ownTasksPreservingQueuedInputs = (
+                  await harness.inspect(context)
+                ).tasks.filter(
                   ({ record }) =>
                     record.conversationId === conversation.id &&
                     !record.owner &&
                     !record.background,
                 )
-                if (own.length === 0) break
-                for (const { record } of own) {
+                if (ownTasksPreservingQueuedInputs.length === 0) break abortUntilIdle
+                for (const { record } of ownTasksPreservingQueuedInputs) {
                   await harness.abortTask(record.id, context)
                   await harness.waitForTask(record.id, context)
                 }
@@ -714,6 +1022,8 @@ export async function createApi(
               break
             }
             case 'configure': {
+              if ((await harness.snapshot(Metadata, conversation.id, context))?.external)
+                throw new HttpError(409, 'Set the model through Antigravity’s ACP controls')
               const configure: ConfigureRequest = {}
               if (data.model !== undefined) {
                 if (!data.model || typeof data.model !== 'object')
@@ -732,7 +1042,6 @@ export async function createApi(
                   throw new HttpError(400, 'Model is not available')
                 configure.model = { provider, modelId }
               }
-              // Pi's policy: a requested level must suit the model; a new model clamps the current one.
               if (data.thinkingLevel !== undefined || configure.model) {
                 const agent = await conversation.agent(context)
                 const ref = configure.model ?? agent.model
@@ -756,6 +1065,8 @@ export async function createApi(
               break
             }
             case 'compact':
+              if ((await harness.snapshot(Metadata, conversation.id, context))?.external)
+                throw new HttpError(409, 'ACP conversations cannot be compacted')
               if (data.instructions !== undefined && typeof data.instructions !== 'string')
                 throw new HttpError(400, 'Invalid instructions')
               json(202, {
@@ -775,10 +1086,9 @@ export async function createApi(
       closed = true
       unsubscribe()
       graph.detach()
-      clearTimeout(timer)
+      scheduleGraph.cancel()
       await Promise.all([...streams].map((stop) => stop()))
       await refreshing
-      events.listeners.delete(indexListener)
       await projectIndex.flush()
     },
   }

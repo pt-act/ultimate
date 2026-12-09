@@ -1,4 +1,5 @@
 /** Pause in the browser: whether this Ultimate is paused, what still runs, and Pause and Play. Browser-safe. */
+import type { ConversationId } from '@earendil-works/pi-durable'
 import { actionRef, docRef } from '../../shared/extension-api.ts'
 
 /**
@@ -10,7 +11,7 @@ export type RateLimit = {
   model: string
   error: string
   at: number
-  conversationId: number
+  conversationId: ConversationId
 }
 
 /**
@@ -24,14 +25,17 @@ export type PauseDocState = {
   limit?: RateLimit
   /** The user pressed Pause during this pause: it never plays by itself. */
   manual?: boolean
-  /** The user's setting: minutes after a rate-limit pause began that Ultimate presses Play by itself; unset is off. */
-  autoPlay?: number
+  /**
+   * The user's setting: minutes after a rate-limit pause began that Ultimate presses Play by itself; `false` when the
+   * user turned it off; unset is the default, 30 minutes.
+   */
+  autoPlay?: number | false
 }
 
 /** A task still running while paused: it finishes on its own, nothing new starts after it. */
 export type RunningTask = {
   task: number
-  conversationId: number
+  conversationId: ConversationId
   /** The conversation's label or title. */
   title?: string
   /** `model response`, the tool's name, or the task kind. */
@@ -45,7 +49,7 @@ export type PauseState = {
   since?: number
   /** The rate limit that paused Ultimate, if one did. */
   limit?: RateLimit
-  /** Minutes after a rate-limit pause began that Play is pressed by itself; unset is off. */
+  /** Minutes after a rate-limit pause began that Play is pressed by itself (30 unless the user changed it); unset is off. */
   autoPlay?: number
   /** When this pause plays by itself (ms): a rate-limit pause the user did not also pause, with the setting on. */
   autoPlayAt?: number
@@ -66,7 +70,8 @@ export const PauseAction = actionRef<null, PauseState>('pause', 'pause')
 export const PlayAction = actionRef<null, PauseState>('pause', 'play')
 /**
  * User-only `{ minutes }`: play by itself that many minutes (1 to 1440) after a rate limit paused Ultimate, once per
- * pause; `null` turns it off. A pause the user pressed never plays by itself. Returns the state.
+ * pause; `null` turns it off. On until the user turns it off, 30 minutes by default. A pause the user pressed never
+ * plays by itself. Returns the state.
  */
 export const AutoPlayAction = actionRef<{ minutes: number | null }, PauseState>('pause', 'autoPlay')
 
@@ -80,7 +85,7 @@ export type PauseNote = { since: number; until: number; finished?: boolean; auto
  * The `pause.held` entry in a subagent's parent, mid-turn when the subagent hit a rate limit: subagent `child` hit
  * `provider`'s limit for `model` at `at` (ms), and Ultimate is paused until Play.
  */
-export type HeldNote = { child: number; provider: string; model: string; at: number }
+export type HeldNote = { child: ConversationId; provider: string; model: string; at: number }
 
 /** The `pause.autoplay` entry in @ultimate's transcript: the rate-limit pause from `since` played by itself at `at`. */
 export type AutoPlayed = { since: number; at: number; minutes: number }

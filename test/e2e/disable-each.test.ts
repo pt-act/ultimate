@@ -1,16 +1,12 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { afterAll, expect, it, vi } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { context } from '../../server/harness.ts'
 import { extensionGraph } from '../../scripts/deps.ts'
 import { fauxServer, removeTemp, temp } from '../helpers.ts'
 
 // Each case boots its own server on its own home; a few at a time keep the machine responsive.
 vi.setConfig({ maxConcurrency: 6 })
-const homes: string[] = []
-afterAll(async () => {
-  for (const home of homes.splice(0)) await removeTemp(home)
-})
 
 const graph = extensionGraph(resolve('extensions'))
 const optional = [...graph].filter(([, entry]) => !entry.core).map(([name]) => name)
@@ -18,8 +14,9 @@ const core = [...graph].filter(([, entry]) => entry.core).map(([name]) => name)
 
 /** A faux server on the built-ins with `disable` in the user's settings, and what it reports. */
 async function boot(disable: string[]) {
+  // Each home holds a full source copy (about 1,000 files): it goes when its case ends, since deleting all of them in
+  // one afterAll took over its 10 s timeout under load.
   const home = await temp('ultimate-disable-each-')
-  homes.push(home)
   await mkdir(join(home, 'project'))
   await mkdir(join(home, '.ultimate'))
   await writeFile(
@@ -44,6 +41,7 @@ async function boot(disable: string[]) {
     }
   } finally {
     await server.close()
+    await removeTemp(home)
   }
 }
 
@@ -52,11 +50,22 @@ it('knows optional extensions and the core tier', () => {
   expect(core).toEqual(expect.arrayContaining(['conversations', 'subagents', 'workspaces']))
 })
 
+/** What turning each required built-in off keeps off with it: the default-on built-ins that declare `requires`. */
+const keptOff: Record<string, string[]> = {
+  dictation: ['side-chat'],
+  'page-agent': ['side-chat'],
+  questions: ['inbox'],
+  'read-aloud': ['side-chat'],
+  system: ['ui'],
+}
+
 it.concurrent.each(optional)('boots cleanly with %s disabled', async (name) => {
   const state = await boot([name])
   expect(state.enabled).not.toContain(name)
   expect(state.errors).toEqual([])
-  expect(state.diagnostics).toEqual([])
+  expect(state.diagnostics).toEqual(
+    (keptOff[name] ?? []).map((other) => `${other} stays off: it requires ${name}, which is off`),
+  )
   expect(state.missing).toEqual([])
   expect(state.tools).toContain('bash')
 })

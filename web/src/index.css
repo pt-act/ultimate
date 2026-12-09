@@ -1,10 +1,10 @@
+@layer ui-sdk;
 @import 'tailwindcss';
 @import '@fontsource-variable/inter';
 
-/* Classes used by extensions and by Streamdown's own renderers. */
+/* Classes used by extensions. */
 @source '../../extensions';
-@source '../../node_modules/streamdown/dist/*.js';
-@source '../../node_modules/@streamdown/code/dist/*.js';
+@source '../../lib/conversation-ref.web.ts';
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -46,6 +46,7 @@
   --diff-add: oklch(0.5 0.14 160);
   --diff-del: oklch(0.53 0.18 25);
   --terminal: oklch(0.955 0.003 270);
+  /* The title bar's colour; the phone's status bar takes it as theme-color #f2f3f5 (index.html, client.ts). */
   --sidebar: oklch(0.965 0.003 270);
   --sidebar-foreground: var(--foreground);
   --sidebar-border: var(--border);
@@ -86,6 +87,7 @@
   --diff-add: oklch(0.78 0.14 160);
   --diff-del: oklch(0.72 0.16 25);
   --terminal: oklch(0.155 0.003 270);
+  /* theme-color #0e0e10 (index.html, client.ts, manifest). */
   --sidebar: oklch(0.165 0.003 270);
   --sidebar-foreground: var(--foreground);
   --sidebar-border: var(--border);
@@ -94,6 +96,11 @@
   --sidebar-primary: var(--primary);
   --sidebar-primary-foreground: var(--primary-foreground);
   --sidebar-ring: var(--ring);
+}
+
+/* An unfolded foldable (755 px portrait) is a tablet, not a stretched phone: `md:` matches `tablet` in viewport.ts. */
+@theme {
+  --breakpoint-md: 45rem;
 }
 
 @theme inline {
@@ -142,10 +149,13 @@
   --radius-xl: calc(var(--radius) + 4px);
   --animate-shimmer: shimmer 1.6s linear infinite;
   --animate-pulse-dot: pulse-dot 1.2s ease-in-out infinite;
+  --animate-glow: glow 3.2s ease-in-out infinite;
   /* Fades softly in; stagger with animation-delay. Opacity only, so a fixed background inside stays on the viewport. */
   --animate-fade-in: fade-in 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
   /* One soft band of light crossing the whole window, off screen at both ends so the loop never shows. */
   --animate-sweep: sweep 2.4s linear infinite;
+  /* A band gliding edge to edge and back, eased at each end; transform only, so the compositor runs it while the page works. */
+  --animate-glide: glide 2.4s ease-in-out infinite alternate;
 
   @keyframes shimmer {
     from {
@@ -168,10 +178,132 @@
       background-position: 0% 0;
     }
   }
+  @keyframes glide {
+    from {
+      transform: translateX(-50%);
+    }
+    to {
+      transform: translateX(200%);
+    }
+  }
+  @keyframes glow {
+    from,
+    to {
+      box-shadow: 0 0 9px 1px var(--glow);
+    }
+    50% {
+      box-shadow: 0 0 3px 0 var(--glow);
+    }
+  }
   @keyframes pulse-dot {
     50% {
       opacity: 0.35;
     }
+  }
+}
+
+@layer components {
+  .living-bubble,
+  .living-scan,
+  .living-spin,
+  .living-load,
+  .living-breathe {
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+  .living-bubble {
+    animation: living-rise 1.6s ease-in infinite;
+  }
+  .living-cursor {
+    animation: living-blink 1.05s steps(1) infinite;
+  }
+  .living-scan {
+    animation: living-scan 2.2s ease-in-out infinite;
+  }
+  .living-spin {
+    animation: living-spin 2.4s ease-in-out infinite;
+  }
+  .living-load {
+    stroke-dasharray: 4 14;
+    animation: living-load 1.4s linear infinite;
+  }
+  .living-dot {
+    animation: living-dot 1.2s ease-in-out infinite;
+  }
+  .living-breathe {
+    animation: living-breathe 2.6s ease-in-out infinite;
+  }
+  .living-late {
+    animation-delay: 0.55s;
+  }
+  .living-later {
+    animation-delay: 0.8s;
+  }
+  @keyframes living-rise {
+    0% {
+      transform: translateY(0);
+      opacity: 0;
+    }
+    20% {
+      opacity: 1;
+    }
+    100% {
+      transform: translateY(-7px);
+      opacity: 0;
+    }
+  }
+  @keyframes living-blink {
+    50% {
+      opacity: 0;
+    }
+  }
+  @keyframes living-scan {
+    0%,
+    100% {
+      transform: translate(-1.5px, 0);
+    }
+    50% {
+      transform: translate(1.5px, -1px);
+    }
+  }
+  @keyframes living-spin {
+    0%,
+    100% {
+      transform: scaleX(1);
+    }
+    50% {
+      transform: scaleX(-1);
+    }
+  }
+  @keyframes living-load {
+    to {
+      stroke-dashoffset: -18;
+    }
+  }
+  @keyframes living-dot {
+    0%,
+    100% {
+      opacity: 0.25;
+    }
+    40% {
+      opacity: 1;
+    }
+  }
+  @keyframes living-breathe {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-1px);
+    }
+  }
+}
+
+@utility empty-row {
+  &:empty,
+  &:has(> [data-empty]:only-child) {
+    display: none;
   }
 }
 
@@ -186,13 +318,35 @@
        lands at 1.94:1 (light) and 2.69:1 (dark) on the accent row, under the 3:1 a focus indicator needs. */
     @apply border-border outline-ring;
   }
+  /* Everything clickable shows the pointer; a disabled control keeps the default cursor. */
+  button,
+  [role='button'],
+  [role='checkbox'],
+  [role='switch'],
+  [role='tab'],
+  [role='menuitem'],
+  [role='option'],
+  [role='radio'],
+  a[href],
+  label[for],
+  label:has(button, input, select),
+  summary,
+  select {
+    cursor: pointer;
+  }
+  :is(button, [role], select):is(:disabled, [aria-disabled='true'], [data-disabled]) {
+    cursor: default;
+  }
   html {
     color-scheme: light;
   }
   /* An app, not a page: swipes and scrolls past an end never navigate back or pull to refresh. */
+  /* Clipped sideways: on Android anything wider than the screen widens the layout viewport and zooms the whole app out,
+     leaving it stuck short and narrow. */
   html,
   body {
     overscroll-behavior: none;
+    overflow-x: clip;
   }
   html.dark {
     color-scheme: dark;
@@ -210,7 +364,7 @@
   }
   /* Installed on a phone, the status line's ends sit in from the rounded corners, so it reaches down into the
      home-indicator band: no empty strip under it, its items still 14px clear of the bottom edge and the indicator. */
-  @media (display-mode: standalone) and (width < 48rem) {
+  @media (display-mode: standalone) and (width < 45rem) {
     .status-line {
       box-sizing: content-box;
       margin-bottom: calc(-1 * var(--inset-bottom));
@@ -244,21 +398,86 @@
   }
 }
 
+/*
+ * Phone layout: the same building blocks, without boxes inside the page. Tool calls, cards and message cards run edge
+ * to edge as rows split by hairlines, and the composer is the one raised surface, a sheet on the status line.
+ * Unlayered, so it wins over the components' utility classes; it hangs on `data-ui` hooks only.
+ */
+@media (width < 45rem) {
+  [data-ui='transcript'] {
+    --gutter: 0.75rem;
+    padding-inline: var(--gutter);
+  }
+  /* Rows that reach the screen's edges: a transcript entry's tool call, card, message card. Inside an
+     opened step list they stay in its indented column, only losing their rounded box. The user's own bubble stays. */
+  :is(
+    [data-ui='transcript'] [data-tool-call-id] [data-ui='tool']:not([data-ui='tool'] *),
+    [data-ui='transcript'] [data-ui='card'],
+    [data-ui='transcript'] [data-ui='message-card-body'],
+    [data-ui='transcript'] [data-ui='message-card'][data-message-input],
+    [data-ui='pinned-prompt'] [data-ui='turn-header']
+  ) {
+    border-radius: 0;
+    border-inline-end-width: 0;
+    &:not([data-ui='transcript-steps'] *) {
+      width: auto;
+      max-width: none;
+      margin-inline: calc(-1 * var(--gutter));
+    }
+    /* Cards and messages keep their accent edge; a tool call or an answer is just a row. */
+    &:not([data-ui='card'], [data-message-input]) {
+      border-inline-start-width: 0;
+    }
+  }
+  /* Back-to-back tool calls form one list: the gap closes and their hairlines overlap. */
+  :is([data-ui='transcript'], [data-ui='transcript-steps'])
+    > :has([data-from] > [data-tool-call-id]:only-child [data-ui='tool'])
+    + :has([data-from] > [data-tool-call-id]:first-child [data-ui='tool']) {
+    margin-top: calc(-0.75rem - 1px);
+  }
+  [data-ui='pinned-prompt'] [data-ui='turn-header'] {
+    border-top-width: 0;
+  }
+  /* A question card's open question needs no frame of its own inside the card; its choices stay tappable boxes. */
+  [data-ui='message-card-body'] fieldset[data-current] {
+    border-color: transparent;
+    background: none;
+  }
+  [data-ui='composer'] {
+    padding: 0;
+    max-width: none;
+    & form {
+      border-width: 1px 0 0;
+      border-radius: 1rem 1rem 0 0;
+      box-shadow: 0 -4px 16px -8px rgb(0 0 0 / 0.25);
+    }
+  }
+  /* The composer's sheet sits on the status line, so the line needs no rule of its own. */
+  :has([data-ui='composer']) > [data-ui='status-line'] {
+    border-top-width: 0;
+  }
+}
+
 /* Touch browsers zoom into a focused field set smaller than 16px. Unlayered, so it wins over text utilities. */
 @media (pointer: coarse) {
+  /* Stays 16px on touch: below it iOS zooms the page when a field takes focus. */
   input,
   textarea,
   select {
-    /* Stays 16px on touch: below it iOS zooms the page when a field takes focus. */
     font-size: 16px;
   }
 }
 
 /*
- * Streamdown's markdown, tuned for a dense transcript. Unlayered on purpose: it wins over the utility classes
- * Streamdown puts on its elements.
+ * Markdown (web/src/components/markdown), tuned for a dense transcript. It styles the plain elements the renderer
+ * draws, so raw HTML in a message looks like the Markdown around it. Unlayered, so it wins over utilities.
  */
 .markdown {
+  /* A long path, hash range or URL breaks inside its line instead of widening the transcript on a phone. */
+  overflow-wrap: break-word;
+  & > :where(:not(:last-child)) {
+    margin-bottom: 1rem;
+  }
   & > :first-child {
     @apply mt-0;
   }
@@ -266,58 +485,99 @@
     @apply mb-0;
   }
   & h1 {
-    @apply mt-5 mb-2 text-[1.0625rem] font-semibold tracking-tight;
+    @apply mt-5 mb-2 text-[1.0625rem] leading-[1.2] font-semibold tracking-tight;
   }
   & h2 {
-    @apply mt-5 mb-2 text-[0.9688rem] font-semibold tracking-tight;
+    @apply mt-5 mb-2 text-[0.9688rem] leading-[1.333] font-semibold tracking-tight;
   }
   & :is(h3, h4, h5, h6) {
-    @apply mt-4 mb-1.5 text-[0.875rem] font-semibold;
+    @apply mt-4 mb-1.5 text-[0.875rem] leading-[1.4] font-semibold;
   }
   & :is(p, ul, ol, blockquote) {
     @apply my-2.5;
   }
-  & :is(a, [data-streamdown='link']):not([data-conversation-mention]) {
-    @apply font-normal text-brand underline decoration-brand/40 underline-offset-2 hover:decoration-brand;
+  & strong {
+    @apply font-semibold;
   }
-  & [data-streamdown='list-item'] {
+  & :is(a, button.link):not([data-conversation-mention], [data-preview-link]) {
+    @apply font-normal wrap-anywhere text-brand underline decoration-brand/40 underline-offset-2 hover:decoration-brand;
+  }
+  & button.link {
+    @apply inline appearance-none text-left;
+  }
+  & ul {
+    @apply list-inside list-disc;
+  }
+  & ol {
+    @apply list-inside list-decimal;
+  }
+  & li :is(ul, ol) {
+    @apply pl-6;
+  }
+  & li {
     @apply py-0.5;
   }
+  & li > p {
+    @apply inline;
+  }
   & blockquote {
-    @apply border-l-2 border-border pl-3 text-muted-foreground;
+    @apply border-l-2 border-border pl-3 text-muted-foreground italic;
   }
   & hr {
     @apply my-5 border-border/70;
   }
-  & [data-streamdown='inline-code'] {
-    @apply rounded-sm bg-muted px-1 py-px font-mono text-[0.86em];
+  & :is(sup, sub) {
+    @apply text-sm;
   }
-  & [data-streamdown='code-block'] {
-    @apply my-3 gap-0 rounded-md border-border/80 bg-terminal p-0;
+  & :not(pre) > code {
+    @apply rounded-sm bg-muted px-1 py-px font-mono text-[0.86em] leading-[1.43];
   }
-  & [data-streamdown='code-block-header'] {
-    @apply h-7 px-3 text-[0.6875rem];
+  & .image {
+    @apply relative my-4 inline-block;
+    & img {
+      @apply max-w-full rounded-lg;
+    }
   }
-  & [data-streamdown='code-block'] > div.absolute {
-    @apply top-0 right-0.5;
+  & .code-block {
+    @apply relative my-3 flex w-full flex-col rounded-md border border-border/80 bg-terminal;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 200px;
   }
-  & [data-streamdown='code-block-actions'] {
-    @apply border-none bg-transparent;
+  & .code-block-header {
+    @apply flex h-7 items-center px-3 text-[0.6875rem] leading-[1.333] text-muted-foreground;
+    & > span {
+      @apply ml-1 font-mono lowercase;
+    }
+    & > button {
+      @apply absolute top-1 right-2 p-1 text-muted-foreground transition-colors hover:text-foreground;
+    }
   }
-  & [data-streamdown='code-block-body'] {
-    @apply rounded-none border-none bg-transparent px-3 pt-0 pb-2.5 font-mono text-[0.75rem] leading-[1.6];
+  & .code-block pre {
+    @apply max-h-[400px] overflow-auto px-3 pt-0 pb-2.5 font-mono text-[0.75rem] leading-[1.6];
   }
-  & [data-streamdown='table-wrapper'] {
-    @apply my-3 gap-0 rounded-md border-border/80 bg-transparent p-0;
+  & .table {
+    @apply my-3 flex flex-col rounded-md border border-border/80;
+    & > div {
+      @apply overflow-auto rounded-md;
+    }
+    & table {
+      @apply w-full divide-y divide-border;
+    }
+    & thead {
+      @apply bg-muted/50;
+    }
+    & tbody {
+      @apply divide-y divide-border;
+    }
+    & :is(th, td) {
+      @apply px-3 py-1.5 text-[0.8125rem] leading-[1.43];
+    }
+    & th {
+      @apply text-left font-semibold whitespace-nowrap;
+    }
   }
-  & [data-streamdown='table-wrapper'] > div {
-    @apply rounded-md border-none bg-transparent;
-  }
-  & [data-streamdown='table-header'] {
-    @apply bg-muted/50;
-  }
-  & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']) {
-    @apply px-3 py-1.5 text-[0.8125rem];
+  & .sr-only {
+    @apply sr-only;
   }
 }
 
@@ -334,7 +594,7 @@
   & :is(p, ul, ol, blockquote) {
     margin-block: 0.8em;
   }
-  & [data-streamdown='list-item'] {
+  & li {
     padding-block: 0.2em;
   }
   & :is(h1, h2, h3, h4, h5, h6) {
@@ -361,10 +621,10 @@
   & :is(code, pre) {
     letter-spacing: 0;
   }
-  & [data-streamdown='code-block-body'] {
+  & .code-block pre {
     font-size: 0.7813rem;
   }
-  & :is([data-streamdown='table-header-cell'], [data-streamdown='table-cell']) {
+  & .table :is(th, td) {
     font-size: 0.8438rem;
     letter-spacing: 0;
   }

@@ -9,6 +9,7 @@ import {
   until,
   post as requestPost,
   sourceCopy,
+  notices,
 } from '../helpers.ts'
 import { context } from '../../server/harness.ts'
 import { actionExec } from '../../server/actions.ts'
@@ -16,8 +17,11 @@ import { actionExec } from '../../server/actions.ts'
 const directories: string[] = []
 const servers: Awaited<ReturnType<typeof createServer>>[] = []
 afterEach(async () => {
-  for (const server of servers.splice(0)) await server.close()
-  for (const path of directories.splice(0)) await removeTemp(path)
+  // Both lists before the first await, so a hook past its timeout cannot delete the next test's folders.
+  const closing = servers.splice(0)
+  const taken = directories.splice(0)
+  for (const server of closing) await server.close()
+  for (const path of taken) await removeTemp(path)
 })
 async function temp() {
   const path = await tempDirectory('ultimate-project-')
@@ -42,8 +46,8 @@ async function extension(root: string, name: string, value: string) {
   await writeFile(join(path, 'value.ts'), `export const value = ${JSON.stringify(value)}`)
   await writeFile(join(path, 'server.ts'), source(name))
   await writeFile(
-    join(path, 'web.tsx'),
-    "import { defineWebExtension } from '@/sdk'; export default defineWebExtension({ name: 'hello' })",
+    join(path, 'web.solid.tsx'),
+    "import { defineWebExtension } from '@/sdk/solid'; export default defineWebExtension({ name: 'hello' })",
   )
   return path
 }
@@ -70,20 +74,15 @@ it('survives invalid settings at boot and mid-run and clears errors after repair
   await server.system.changed()
   await until(() => server.system.current().project.settings.custom === 1)
   expect(server.system.current().project.settingsError).toBeUndefined()
-  const notices: string[] = []
-  server.events.listeners.add((name, data) => {
-    if (name === 'notice') notices.push(JSON.stringify(data))
-  })
   for (const invalid of ['[]', 'null', '42', '{bad']) {
-    const before = notices.length
+    const before = (await notices(server)).length
     await writeFile(file, invalid)
     server.vite.watcher.emit('change', file)
-    await until(() => notices.length > before)
+    await until(async () => (await notices(server)).length > before)
     await server.system.changed()
     expect(server.system.current().project.settings).toEqual({})
     expect(server.system.current().project.settingsError).toBeTruthy()
   }
-  expect(notices.length).toBeGreaterThan(0)
   await writeFile(file, '{}')
   await server.system.changed()
   await until(() => !server.system.current().project.settingsError)
@@ -113,7 +112,7 @@ it('discovers late project and user roots and follows extension symlinks with br
     await until(
       () => !!server.extensions.info().find((entry) => entry.name === name)?.server?.loadedAt,
     )
-    await until(async () => (await server.web.facets()).includes(join(path, 'web.tsx')))
+    await until(async () => (await server.web.facets()).includes(join(path, 'web.solid.tsx')))
   }
   expect(
     server.extensions.info().find((entry) => entry.name === 'broken-link')?.server?.error,
@@ -165,23 +164,26 @@ it('loads external project facets over user and built-in names, actions and tran
   expect(record().server?.error).toBeUndefined()
   const added = join(projectRoot, '.ultimate/extensions/added')
   const facets = () => server.web.facets()
-  expect(await facets()).not.toContain(join(added, 'web.tsx'))
+  expect(await facets()).not.toContain(join(added, 'web.solid.tsx'))
   await mkdir(added, { recursive: true })
-  await writeFile(join(added, 'web.tsx'), 'export default {}')
-  await until(async () => (await facets()).includes(join(added, 'web.tsx')))
+  await writeFile(join(added, 'web.solid.tsx'), 'export default {}')
+  await until(async () => (await facets()).includes(join(added, 'web.solid.tsx')))
   await rm(added, { recursive: true })
-  await until(async () => !(await facets()).includes(join(added, 'web.tsx')))
-  expect(await facets()).toContain(join(path, 'web.tsx'))
+  await until(async () => !(await facets()).includes(join(added, 'web.solid.tsx')))
+  expect(await facets()).toContain(join(path, 'web.solid.tsx'))
   expect(
     await post(server.url, '/api/extensions/coding-tools/actions/hello', { ok: true }),
   ).toEqual({
     status: 200,
-    data: { result: { args: { ok: true }, value: 'project', cwd: projectRoot } },
+    data: {
+      result: { args: { ok: true }, value: 'project', cwd: projectRoot },
+      rev: expect.any(Number),
+    },
   })
   expect((await post(server.url, '/api/extensions/coding-tools/actions/unknown')).status).toBe(404)
   expect(await post(server.url, '/api/extensions/coding-tools/actions/fail')).toEqual({
     status: 500,
-    data: { error: 'deliberate failure' },
+    data: { error: 'deliberate failure', rev: expect.any(Number) },
   })
   expect((await post(server.url, '/api/extensions/coding-tools/actions/timeout')).status).toBe(500)
   expect(

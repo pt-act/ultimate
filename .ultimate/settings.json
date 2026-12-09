@@ -2,7 +2,11 @@
   "extensions": { "enable": ["showme"] },
   "modelFamilies": {
     "families": {
-      "lead": { "model": "dl/deepseek/deepseek-v4.1-flash-1017", "thinking": "high", "color": "orange" },
+      "lead": {
+        "model": "dl/deepseek/deepseek-v4.1-flash-1017",
+        "thinking": "high",
+        "color": "orange"
+      },
       "review": { "model": "agentrouter/gpt-6.2-sol", "thinking": "high" },
       "fast": { "model": "dl/deepseek/deepseek-v4.1-flash-1017" },
       "default": { "model": "dl/z-ai/glm-5.3-flash", "thinking": "high" },
@@ -25,8 +29,14 @@
   },
   "lander": {
     "checks": [
-      { "command": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm check", "timeout": 600 },
-      { "command": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm test -- --maxWorkers=3", "timeout": 2400 }
+      {
+        "command": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm check",
+        "timeout": 600
+      },
+      {
+        "command": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm test -- --maxWorkers=3",
+        "timeout": 2400
+      }
     ],
     "push": "origin"
   }

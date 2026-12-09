@@ -1,17 +1,35 @@
 /** Keep warm in the browser: whether @ultimate's prompt cache is kept warm, and the last ping. Browser-safe. */
+import type { TaskId } from '@earendil-works/pi-durable'
 import { actionRef, docRef } from '../../shared/extension-api.ts'
 
 /**
- * One keep-warm request: when, on which model, what it read from and wrote to the cache, or why it failed. Recorded as
+ * One keep-warm request: when, on which provider and model, what it read from and wrote to the cache, or why it failed. Recorded as
  * `interrupted` before it is sent, so a crash mid-request counts as a failure.
  */
-export type Ping = { at: number; model: string; read?: number; write?: number; error?: string }
+export type Ping = {
+  at: number
+  /** @ultimate's conversation whose cache it renewed; absent on pings recorded before it was, which count for @ultimate's current one. */
+  conversation?: number
+  provider: string
+  model: string
+  read?: number
+  write?: number
+  error?: string
+}
 
 /**
  * On conversation 1. `off` when the user turned it off (it is on by default); the user's latest input to @ultimate
- * (ms, from `user.input` events); the last ping and how many ran.
+ * (ms, from `user.input` events); when @ultimate last got an answer that read or wrote its cache, per
+ * `conversation:provider/model` (ms); the last ping and how many ran; the task that sleeps until the next ping, while one is planned.
  */
-export type WarmDocState = { off?: true; inputAt?: number; last?: Ping; pings?: number }
+export type WarmDocState = {
+  off?: true
+  inputAt?: number
+  answers?: Record<string, number>
+  last?: Ping
+  pings?: number
+  waker?: TaskId
+}
 
 export type WarmState = {
   on: boolean

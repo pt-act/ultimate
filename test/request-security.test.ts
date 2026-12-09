@@ -1,5 +1,12 @@
 import { expect, it } from 'vitest'
-import { admit, deviceOf, loopbackAuthority, loopbackOrigin } from '../server/request-security.ts'
+import {
+  admit,
+  createAccess,
+  deviceOf,
+  loopbackAuthority,
+  loopbackOrigin,
+  writerDevice,
+} from '../server/request-security.ts'
 
 it.each(['127.0.0.1', 'localhost', '[::1]', 'ultimate.localhost', 'preview.ultimate.localhost'])(
   'admits direct loopback host and origin %s on the listening port',
@@ -128,23 +135,72 @@ it('admits a loopback frame only from this site, so the preview keeps working', 
   expect(await admit(frame('cross-site'), '4799', new Set())).toBe(false)
 })
 
+it('admits only a verified same-site iframe GET navigation to the tailnet UI root', async () => {
+  const host = 'preview.example.ts.net:4799'
+  const access = createAccess()
+  access.allow({
+    origin: `https://${host}`,
+    verify: ({ headers }) =>
+      headers['tailscale-user-login'] === 'owner@example.com'
+        ? { login: 'owner@example.com' }
+        : undefined,
+  })
+  const frame = {
+    method: 'GET',
+    url: '/',
+    headers: {
+      host,
+      'x-forwarded-for': '100.64.0.2',
+      'tailscale-user-login': 'owner@example.com',
+      'sec-fetch-site': 'same-site',
+      'sec-fetch-mode': 'navigate',
+      'sec-fetch-dest': 'iframe',
+    },
+  }
+  const check = (request: Parameters<typeof admit>[0]) => admit(request, '4799', access.rules)
+  expect(await check(frame)).toBe(true)
+  expect(await check({ ...frame, url: '/?conversation=2' })).toBe(true)
+  expect(await check({ ...frame, url: '/api/models' })).toBe(false)
+  expect(await check({ ...frame, method: 'POST' })).toBe(false)
+  for (const headers of [
+    { 'tailscale-user-login': undefined },
+    { 'sec-fetch-site': 'cross-site' },
+    { 'sec-fetch-mode': 'no-cors' },
+    { upgrade: 'websocket' },
+  ]) {
+    expect(await check({ ...frame, headers: { ...frame.headers, ...headers } })).toBe(false)
+  }
+})
+
 it('labels a request by its browser, with the Tailscale login only behind Serve', () => {
   const iphone =
     'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'
   const linux = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/141.0 Safari/537.36'
-  expect(deviceOf({ 'user-agent': iphone })).toEqual({ device: 'phone safari' })
+  expect(deviceOf({ 'user-agent': iphone })).toEqual({ device: 'phone safari on ios' })
+  expect(deviceOf({ 'x-ultimate-zone': 'Europe/Vienna' }).zone).toBe('Europe/Vienna')
+  expect(deviceOf({ 'x-ultimate-zone': 'Not/AZone' })).toEqual({ device: 'desktop other' })
   expect(
     deviceOf({
       'user-agent': linux,
       'tailscale-user-login': 'me@example.com',
       'x-forwarded-for': '100.64.0.2',
     }),
-  ).toEqual({ device: 'desktop chrome', login: 'me@example.com', address: '100.64.0.2' })
+  ).toEqual({ device: 'desktop chrome on linux', login: 'me@example.com', address: '100.64.0.2' })
   // A login header that no proxy set is a local client's claim, not Tailscale's.
   expect(deviceOf({ 'user-agent': linux, 'tailscale-user-login': 'me@example.com' })).toEqual({
-    device: 'desktop chrome',
+    device: 'desktop chrome on linux',
   })
   expect(deviceOf({})).toEqual({ device: 'desktop other' })
+})
+
+it("names a writer's login only when the page says a person made the request", () => {
+  const serve = { 'tailscale-user-login': 'me@example.com', 'x-forwarded-for': '100.64.0.2' }
+  expect(writerDevice(serve).login).toBe('me@example.com')
+  expect(writerDevice({ ...serve, 'x-ultimate-source': 'agent' })).toEqual({
+    device: 'desktop other',
+    address: '100.64.0.2',
+  })
+  expect(writerDevice({ ...serve, 'x-ultimate-source': 'app' }).login).toBeUndefined()
 })
 
 it('keeps only the tailnet address Serve forwarded', () => {
@@ -158,4 +214,22 @@ it('keeps only the tailnet address Serve forwarded', () => {
   expect(address('100.64.0.9, 192.168.1.5')).toBeUndefined()
   for (const outside of ['127.0.0.1', '192.168.1.5', '100.128.0.1', '::1', 'not-an-ip', ''])
     expect(address(outside)).toBeUndefined()
+})
+
+it('refuses another site’s no-cors request to loopback, which carries no Origin, but lets it navigate', async () => {
+  const host = '127.0.0.1:4799'
+  const from = (site: string, mode: string, dest: string, url = '/api/events') =>
+    admit(
+      {
+        method: 'GET',
+        url,
+        headers: { host, 'sec-fetch-site': site, 'sec-fetch-mode': mode, 'sec-fetch-dest': dest },
+      },
+      '4799',
+      new Set(),
+    )
+  expect(await from('cross-site', 'no-cors', 'script')).toBe(false)
+  expect(await from('same-site', 'no-cors', 'image')).toBe(false)
+  expect(await from('cross-site', 'navigate', 'document', '/')).toBe(true)
+  expect(await from('same-origin', 'cors', 'empty')).toBe(true)
 })

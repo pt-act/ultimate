@@ -1,14 +1,18 @@
-import type { JsonValue } from '@earendil-works/chord'
-import type { Op } from '@earendil-works/chord/delta'
-import type { AuthType, ModelThinkingLevel } from '@earendil-works/pi-ai'
 import type {
-  ConversationView,
+  ConversationId,
+  TaskId,
+  EntryId,
+  ConversationView as PiWindowInEntryIdOrder,
   EntryRecord,
   JsonObject,
   ModelRef,
   TaskGraph,
 } from '@earendil-works/pi-durable'
+import type { JsonValue } from '@earendil-works/chord/json'
+import type { Op } from '@earendil-works/chord/delta'
+import type { AuthType, ModelThinkingLevel } from '@earendil-works/pi-ai'
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent'
+import type { UiSource } from './events.ts'
 
 export const imageMimeTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 export const maxImageBytes = 2 * 1024 * 1024
@@ -18,16 +22,8 @@ export interface SubmitRequest {
   text: string
   images?: { data: string; mimeType: string }[]
   whenBusy?: 'steer' | 'followUp'
-  /**
-   * The caller's idempotency key, unique per message the user meant to send. A resend after a lost response
-   * carries the same key and is answered with the original submission instead of adding a second turn.
-   */
   requestId?: string
 }
-/**
- * The longest accepted `requestId`. The key is recorded in the durable submission, so an unbounded one would let a
- * caller store an arbitrary payload per message; a uuid is 36 characters.
- */
 export const maxRequestIdLength = 128
 export interface SubmitResponse {
   submissionId: number
@@ -36,74 +32,78 @@ export interface ConfigureRequest {
   model?: ModelRef
   thinkingLevel?: ModelThinkingLevel
 }
-/**
- * A conversation's view as `/api/events` streams it: Pi's window over its newest entries in id order, head markers
- * where they were written, with `before` the entry just before the window (absent when the window starts the
- * transcript), so `/history` pages on from `before + 1`.
- */
-export type StreamedView = ConversationView
-/** Stored history, newest first; `before` is the exclusive cursor for the next page. */
+export type StreamedView = PiWindowInEntryIdOrder
+type NewestFirstEntries = EntryRecord[]
+type ExclusiveHistoryCursor = EntryId
+export function historyCursorFromStreamBefore(
+  entryImmediatelyBeforeWindow: StreamedView['before'],
+): ExclusiveHistoryCursor | undefined {
+  return entryImmediatelyBeforeWindow === undefined
+    ? undefined
+    : ((entryImmediatelyBeforeWindow + 1) as EntryId)
+}
 export interface HistoryResponse {
-  entries: EntryRecord[]
-  before?: number
+  entries: NewestFirstEntries
+  before?: ExclusiveHistoryCursor
 }
 export interface CompactResponse {
-  taskId: number
+  taskId: TaskId
 }
 export interface EmptyResponse {
   ok: true
 }
+type UnixTimestampMs = number
 export interface ConversationSummary {
-  id: number
-  /** The conversation that owns this subagent or lander. */
-  parentConversationId?: number
-  /** The source and history entry of an ownerless branch. */
-  branchOf?: { conversationId: number; at: number }
-  ownerTaskId?: number
-  /** A short name its creator gave it, shown before its title. */
+  id: ConversationId
+  parentConversationId?: ConversationId
+  branchOf?: { conversationId: ConversationId; at: EntryId }
+  forkOf?: { conversationId: ConversationId; at: EntryId }
+  ownerTaskId?: TaskId
   label?: string
+  external?: string
   title?: string
   cwd?: string
   busy: boolean
-  /** Timestamp (ms) of its latest user message; absent when it has none. */
-  inputAt?: number
-  /** Timestamp (ms) of its latest assistant message; absent when it has none. */
-  answerAt?: number
+  inputAt?: UnixTimestampMs
+  answerAt?: UnixTimestampMs
 }
 export interface CreateConversationRequest {
   cwd?: string
   title?: string
 }
 export interface CreateConversationResponse {
-  id: number
+  id: ConversationId
 }
 export interface ExtensionActionRequest {
   args: JsonValue
-  conversationId?: number
+  conversationId?: ConversationId
 }
 export interface ExtensionActionResponse {
-  result: JsonValue
+  result?: JsonValue
+  rev?: number
+  superseded?: true
 }
+type AlwaysEnabledCore = true
 export interface ExtensionInfo {
   name: string
   enabled: boolean
-  /** Core tier (`export const tier = 'core'` in its api.ts): always on; settings cannot disable it. */
-  core?: true
+  core?: AlwaysEnabledCore
+  requires?: string[]
+  offForMissing?: string[]
   source: 'builtin' | 'user' | 'project'
   replaces?: 'builtin'
   layer: 'default' | 'user' | 'project' | 'folder'
   path: string
   actions: string[]
+  events: string[]
   readme?: string
   facets: { server: boolean; web: boolean }
   server?: {
     loadedAt?: string
-    /** Each tool's name and the first line of its description. */
     tools: { name: string; description: string }[]
     sections: string[]
     hooks: number
     docs: string[]
-    /** `provider`: a model provider whose configured auth stands in for the secret. */
     secrets?: { name: string; description: string; url?: string; provider?: string }[]
     error?: string
   }
@@ -155,11 +155,6 @@ export interface SystemInfo {
     settingsError?: string
   }
   code: { ultimateRoot: string; branch: string; sha: string; dirty: boolean; coreStale?: boolean }
-  /**
-   * The web bundle served now; a page on another id reloads onto it. `changed` lists the sources that changed since the
-   * previous bundle, relative to the Ultimate root when inside it. `building` is set while a rebuild runs; the last
-   * build's `left` names facets left out with their errors, `error` a build that failed as a whole and kept `id`.
-   */
   web: {
     id: string
     changed: string[]
@@ -169,10 +164,6 @@ export interface SystemInfo {
   }
   extensionDiagnostics: string[]
   extensions: ExtensionInfo[]
-  /**
-   * Loaded skills: `scope` is where the winner came from, `overrides` the paths of same-named skills in earlier scopes,
-   * `manual` a skill with `disable-model-invocation` that the model is never shown.
-   */
   skills: {
     name: string
     description: string
@@ -181,7 +172,6 @@ export interface SystemInfo {
     overrides: string[]
     manual?: true
   }[]
-  /** Pi's warnings and errors from loading skills: malformed files, missing descriptions, invalid names. */
   skillDiagnostics: { type: 'warning' | 'error' | 'collision'; message: string; path?: string }[]
   contextFiles: string[]
 }
@@ -209,25 +199,60 @@ export interface ModelsResponse {
     available: boolean
   }[]
 }
-/** `POST /api/ui`: set and delete keys of the root conversation's `ultimate.ui` document. */
+export interface UiOp {
+  key: string
+  value?: JsonValue
+  who?: UiSource['source']
+  seq?: number
+}
 export interface UiUpdateRequest {
-  set?: Record<string, JsonValue>
-  delete?: string[]
+  ops: UiOp[]
+  tab?: string
 }
-/** The document key counting UI commits; each `POST /api/ui` increments it in its own commit. */
 export const UI_REVISION = 'ui.rev'
-/** The revision the update committed as: the stream shows it once its `ui.rev` reaches this. */
-export interface UiUpdateResponse {
-  ok: true
-  rev: number
+export const viewerUiKey = (viewer: string, key: string) => `viewer:${viewer}:${key}`
+export const parseViewerUiKey = (stored: string) => {
+  const match = /^viewer:([^:]+):(.+)$/.exec(stored)
+  return match ? { viewer: match[1], key: match[2] } : undefined
 }
-/**
- * Events of `GET /api/events`, one stream per browser tab. `stream` comes first with the id that
- * `POST /api/events/<stream>/<sub>` (`{ conversation?, docs?, view? }`) and `DELETE` use to open and close a subscription
- * of a conversation; `view`, `ops`, `doc` and `docOps` belong to one, whose id is their first data line.
- */
+export const sharedUiKey = (stored: string) => parseViewerUiKey(stored)?.key ?? stored
+export const SOURCE_HEADER = 'x-ultimate-source'
+export const ZONE_HEADER = 'x-ultimate-zone'
+type CommittedUiRevision = number
+export type UiUpdateResponse = { ok: true; rev: CommittedUiRevision }
+type StreamHandshakeBeforeSubscriptions = { id: string; login?: string }
+type HttpStatusOfRefusedOpen = number
+export interface ReadSpec {
+  extension: string
+  action: string
+  args: JsonValue
+  conversation?: number
+}
+export type ViewSubscription = { sub: number; conversation?: number; docs: string[]; view: boolean }
+export type ReadSubscription = { sub: number; read: ReadSpec; every?: ReadAgainAfterMs }
+export const MAX_SUBSCRIPTION_BATCH_BYTES = 1024 * 1024
+export interface SubscriptionsRequest {
+  subscribe: (ViewSubscription | ReadSubscription)[]
+  unsubscribe: number[]
+}
+type ReadAgainAfterMs = number
+export type ReadPayload = { result: JsonValue } | { error: string; status: number }
+export type ReadEvent = ReadPayload & { rev: number }
+export interface SubscriptionsAnswer {
+  ok: true
+  refused: Record<number, HttpStatusOfRefusedOpen>
+}
+export interface PresentPage {
+  viewer?: string
+  login?: string
+  device: string
+  visible: boolean
+}
+export const HEARTBEAT_MS = 15_000
 export interface ServerEvents {
-  stream: { id: string }
+  stream: StreamHandshakeBeforeSubscriptions
+  viewer: { viewer?: string }
+  pages: readonly PresentPage[]
   system: SystemInfo
   conversations: ConversationSummary[]
   view: StreamedView
@@ -237,5 +262,9 @@ export interface ServerEvents {
   doc: { kind: string; value: Readonly<JsonObject> | null }
   docOps: { kind: string; ops: readonly Op[] }
   tasks: TaskGraph
+  conversationsOps: readonly Op[]
+  tasksOps: readonly Op[]
   notice: Notice
+  read: ReadEvent
+  heartbeat: Record<string, never>
 }

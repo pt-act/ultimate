@@ -1,4 +1,4 @@
-Tracks whether each model provider works on this machine, from every real response, and reports a failing one to the `setup` status-line item.
+Warns you in the status line when a model provider stops working on this machine. It tracks whether each model provider works on this machine, from every real response, and reports a failing one to the `setup` status-line item.
 
 ## What is stored
 
@@ -17,7 +17,7 @@ One file per machine, `~/.ultimate/health.json`, written by every Ultimate home 
 }
 ```
 
-Times are epoch milliseconds. `lastOk`, `lastFail` and `lastUsed` come from real calls; nothing pings a provider. Two more fields count failures: `lastAuth`, and `transient`, the newest three transient failure times. They decide the state and are not reported. Only failures newer than `lastOk` count, so writes arriving out of order from two homes still give the same state.
+Times are epoch milliseconds. `lastOk`, `lastFail` and `lastUsed` come from real calls; nothing pings a provider. Three more fields count failures: `lastAuth`, `billing`, and `transient` (the newest three billing and transient failure times). They decide the state and are not reported. Only failures newer than `lastOk` count, so writes arriving out of order from two homes still give the same state.
 
 ## When a provider is failing
 
@@ -25,9 +25,11 @@ Each failure is classified by its summary (`failureKind` in `store.ts`):
 
 - **auth** (401, 403, `invalid_grant`, `authentication_error`, `revoked`, …) turns the provider `failing` at once: the login is broken.
 - **capacity** (429, 529, `overloaded_error`, rate-limit and quota codes) never does: the provider is busy, not the login. It is kept as the last error only.
-- **transient** (timeouts, network errors, any other failure) turns it `failing` at the third in a row with no success between, or at one 5 minutes or more after the first of the streak. Capacity failures neither count toward a streak nor stretch its window.
+- **request** (400, 413, 422, `invalid_request_error`, `context_length_exceeded`, `request_too_large`) never does either: the provider answered and refused that one request (a thinking level or parameter the model does not take, a prompt over its context), so retrying it fails the same way and the provider is fine. It is kept as the last error only.
+- **transient** (timeouts, network errors, any other failure) turns it `failing` at the third in a row with no success between, or at one 5 minutes or more after the first of the streak. Capacity and request failures neither count toward a streak nor stretch its window.
+- **billing** (402: a credit or spending limit, such as OpenRouter's `in_flight_budget_exhausted`) counts like a transient failure, but the provider's `cause` is `billing`, so the setup popover asks for credits instead of a new login.
 
-A success newer than the failures ends both. Otherwise a provider is `ok` once it has a `lastOk`, else `unknown`. Writes read, merge each timestamp by its maximum (the `error` stays with the newest `lastFail`), count the new failure and rename a temporary file into place; two homes writing at once lose at most one event. An error is stored only as a structured summary: the HTTP status (when the message starts with it or names it, `status 401`) and the words of a fixed list of provider error codes and network errors it contains (`invalid_grant`, `rate_limit_error`, `overloaded`, `ECONNREFUSED`, …, `KNOWN` in `store.ts`), or "request failed". Its free text never is, so no request or auth contents reach the file; add a code to `KNOWN` to keep it. Health stays on this machine.
+A success newer than the failures ends both. A streak failure older than a day stops counting when health is read (`STALE`), so a provider nobody calls any more stops warning; an auth failure keeps warning until a success or a login change. A failing provider carries its `cause`: `auth`, `billing` or `transient`. Otherwise a provider is `ok` once it has a `lastOk`, else `unknown`. Writes read, merge each timestamp by its maximum (the `error` stays with the newest `lastFail`), count the new failure and rename a temporary file into place; two homes writing at once lose at most one event. An error is stored only as a structured summary: the HTTP status (when the message starts with it or names it, `status 401`, `API error (400)`) and the words of a fixed list of provider error codes and network errors it contains (`invalid_grant`, `rate_limit_error`, `overloaded`, `ECONNREFUSED`, …, `KNOWN` in `store.ts`), or "request failed". Its free text never is, so no request or auth contents reach the file; add a code to `KNOWN` to keep it. A `token_expired` error (an expired credential, `lib/expired-credential.ts`) also keeps `renew`: the https origin it names to get a new one, without path or query, so the setup note can say where to renew it. A stalled stream (`Model stream stalled: <model> …`, where `<model>` is the provider and model of the response itself) is stored as `stalled <model>`, a transient failure, so the setup note names the model instead of a login; text that only looks like a stall keeps only its codes. Health stays on this machine.
 
 ## Login changes
 

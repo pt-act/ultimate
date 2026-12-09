@@ -1,4 +1,6 @@
-import type { ComponentType } from 'react'
+import type { Component } from 'solid-js'
+import { deadline } from '../../../lib/timers.shared.ts'
+import type { Cancel } from '../../../lib/timers.shared.ts'
 import type { ConversationSummary } from '../../../shared/protocol.ts'
 import { events } from './events.ts'
 import { errorMessage } from './format.ts'
@@ -15,8 +17,10 @@ import type {
   DocumentContribution,
   EntryRenderer,
   InboxRenderer,
+  InlineCodeRenderer,
   LinkRenderer,
   PanelContribution,
+  ShortcutMap,
   SlotName,
   SurfaceContribution,
   ToolRenderer,
@@ -24,17 +28,16 @@ import type {
   WebExtension,
 } from './types.ts'
 
-/** Lazily imports one `extensions/<name>/web.tsx`; the key of its loader is the file path. */
 export type ExtensionLoader = () => Promise<unknown>
+type BuiltinUserProjectByName = Readonly<Record<string, ExtensionLoader>>
 
 export interface ExtensionRecord {
   name: string
-  /** The installed version; kept when a later load fails, like the server facet. */
   extension?: WebExtension
-  /** Why the latest load failed. */
+
   error?: string
   loading: boolean
-  /** Bumped on every install, so error boundaries reset. */
+
   version: number
 }
 
@@ -42,7 +45,7 @@ export interface SlotItem {
   key: string
   extension: string
   version: number
-  component: ComponentType
+  component: Component
   phone: boolean
 }
 export interface PanelItem extends PanelContribution {
@@ -55,14 +58,18 @@ export interface SurfaceItem extends SurfaceContribution {
 }
 export interface CommandItem extends CommandContribution {
   extension: string
+  /** The keys its contribution declares, before the user's shortcuts apply. */
+  defaultKeys?: string
 }
 export interface DocumentItem extends DocumentContribution {
   extension: string
   version: number
 }
 
+const facetPath = /extensions\/([^/]+)\/web(\.solid)?\.tsx(?:\?.*)?$/
+
 export function extensionName(path: string): string | undefined {
-  return /extensions\/([^/]+)\/web\.tsx(?:\?.*)?$/.exec(path)?.[1]
+  return facetPath.exec(path)?.[1]
 }
 
 type Check = (value: unknown) => boolean
@@ -72,8 +79,8 @@ const isString: Check = (value) => typeof value === 'string'
 const isNumber: Check = (value) => typeof value === 'number'
 const isBoolean: Check = (value) => typeof value === 'boolean'
 const isFunction: Check = (value) => typeof value === 'function'
-/** A function or class component, or an exotic one such as `memo(…)`. */
-const isComponent: Check = (value) => isFunction(value) || (isObject(value) && '$$typeof' in value)
+
+const isComponent: Check = isFunction
 const optional =
   (check: Check): Check =>
   (value) =>
@@ -94,7 +101,6 @@ const isContribution: Check = (value) =>
   isFunction(value) ||
   fields({ component: isComponent, order: optional(isNumber), phone: optional(isBoolean) })(value)
 
-/** What each contribution must look like; a facet that does not match keeps its previous version installed. */
 const shapes: Record<keyof WebExtension, [Check, string]> = {
   slots: [
     objectOf((value) => isContribution(value) || arrayOf(isContribution)(value)),
@@ -122,9 +128,10 @@ const shapes: Record<keyof WebExtension, [Check, string]> = {
         description: optional(isString),
         order: optional(isNumber),
         component: isComponent,
+        badge: optional(isComponent),
       }),
     ),
-    'an array of { id, title, icon, description?, order?, component }',
+    'an array of { id, title, icon, description?, order?, component, badge? }',
   ],
   tools: [objectOf(isComponent), 'an object of tool name → component'],
   toolLines: [objectOf(isComponent), 'an object of tool name → line component'],
@@ -132,6 +139,7 @@ const shapes: Record<keyof WebExtension, [Check, string]> = {
   inbox: [isComponent, 'an inbox renderer component'],
   composer: [isComponent, 'a composer renderer component'],
   link: [isComponent, 'a link renderer component'],
+  inlineCode: [isComponent, 'an inline code renderer component'],
   codeBlocks: [objectOf(isComponent), 'an object of code block language → component'],
   messageActions: [arrayOf(isComponent), 'an array of message action components'],
   messageDetails: [arrayOf(isComponent), 'an array of message detail components'],
@@ -180,16 +188,13 @@ const shapes: Record<keyof WebExtension, [Check, string]> = {
 
 function validate(module: unknown): WebExtension {
   const extension = isObject(module) && 'default' in module ? module.default : undefined
-  if (!isObject(extension)) throw new Error('web.tsx must default-export defineWebExtension({ … })')
+  if (!isObject(extension))
+    throw new Error('A web facet must default-export defineWebExtension({ … })')
   for (const [key, [check, shape]] of Object.entries(shapes))
     if (!optional(check)(extension[key])) throw new Error(`${key} must be ${shape}`)
   return extension
 }
 
-/**
- * The installed web facets. Each loads on its own: a broken one records its error and leaves the others (and its own
- * previous version) running.
- */
 export function createRegistry() {
   let records: readonly ExtensionRecord[] = []
   let readiness = { ready: false, timedOut: false, failed: [] as string[], pending: [] as string[] }
@@ -197,7 +202,7 @@ export function createRegistry() {
   let generation = 0
   let pending = new Set<string>()
   let settled = false
-  let deadline: ReturnType<typeof setTimeout> | undefined
+  let cancelDeadline: Cancel | undefined
   let systemReceived = false
   const refreshReady = (timedOut = readiness.timedOut) => {
     const failed = records.filter((record) => record.error).map((record) => record.name)
@@ -214,7 +219,7 @@ export function createRegistry() {
       emit()
     }
     if (becameReady) {
-      clearTimeout(deadline)
+      cancelDeadline?.()
       events.emit('ultimate:ready', { failed, pending: loading, timedOut })
     }
   }
@@ -231,11 +236,11 @@ export function createRegistry() {
   const install = (name: string, module: unknown) => {
     try {
       const extension = validate(module)
-      update(name, (record) =>
-        record.extension === extension && !record.error && !record.loading
+      update(name, (record) => {
+        return record.extension === extension && !record.error && !record.loading
           ? record
-          : { name, extension, loading: false, version: record.version + 1 },
-      )
+          : { ...record, extension, loading: false, error: undefined, version: record.version + 1 }
+      })
       events.emit('ultimate:extension-loaded', { name })
     } catch (error) {
       fail(name, error)
@@ -250,7 +255,7 @@ export function createRegistry() {
   return {
     getSnapshot: () => records,
     getReady: () => readiness,
-    /** The stream's first system snapshot is the other half of page readiness. */
+
     receiveSystem() {
       systemReceived = true
       refreshReady()
@@ -261,14 +266,14 @@ export function createRegistry() {
         listeners.delete(listener)
       }
     },
-    /** Load facets in discovery order (built-in → user → project, then name), dropping missing facets. */
-    async setLoaders(loaders: Readonly<Record<string, ExtensionLoader>>) {
-      if (!started) deadline = setTimeout(() => refreshReady(true), 8000)
+
+    async setLoaders(lastWinsDiscoveryOrder: BuiltinUserProjectByName) {
+      if (!started) cancelDeadline = deadline(8000, () => refreshReady(true))
       started = true
       const current = ++generation
       settled = false
       tokens.clear()
-      const entries = Object.entries(loaders).flatMap(([path, loader]) => {
+      const entries = Object.entries(lastWinsDiscoveryOrder).flatMap(([path, loader]) => {
         const name = extensionName(path)
         return name ? [{ name, loader }] : []
       })
@@ -300,16 +305,6 @@ export function createRegistry() {
         refreshReady()
       }
     },
-    /** Install a facet loaded on its own. */
-    replace(name: string, module: unknown) {
-      tokens.set(name, {})
-      pending.delete(name)
-      install(name, module)
-    },
-    /** Record a failed load; the previous version stays installed. */
-    fail(name: string, error: unknown) {
-      if (records.some((record) => record.name === name)) fail(name, error)
-    },
   }
 }
 export type Registry = ReturnType<typeof createRegistry>
@@ -324,7 +319,6 @@ function normalize(value: Contribution | readonly Contribution[] | undefined) {
   )
 }
 
-/** Components for a slot, by `order`, then discovery order, then position. */
 export function slotItems(records: readonly ExtensionRecord[], slot: SlotName): SlotItem[] {
   return records
     .flatMap(({ name, extension, version }) =>
@@ -341,18 +335,12 @@ export function slotItems(records: readonly ExtensionRecord[], slot: SlotName): 
     .map(({ order: _order, ...item }) => item)
 }
 
-/** Every facet that provides `point`, in discovery order: for points that combine their providers' values. */
 export function provisionsOf(records: readonly ExtensionRecord[], point: string) {
   return records.flatMap(({ name, extension, version }) =>
     (extension?.provides ?? [])
       .filter((provision) => provision.point === point)
       .map((provision) => ({ extension: name, version, use: provision.use })),
   )
-}
-
-/** The facet that provides `point`: the last in discovery order. */
-export function provisionOf(records: readonly ExtensionRecord[], point: string) {
-  return provisionsOf(records, point).at(-1)
 }
 
 export function panelItems(records: readonly ExtensionRecord[]): PanelItem[] {
@@ -363,20 +351,17 @@ export function panelItems(records: readonly ExtensionRecord[]): PanelItem[] {
     .toSorted((a, b) => (a.order ?? 0) - (b.order ?? 0))
 }
 
-/**
- * The shown panel, `selected` or else the first with a tab (none while only tabless ones exist), and the tab row: every
- * panel with a tab, plus a tabless one (`tab: false`) while it is shown.
- */
-export function shownPanels(panels: readonly PanelItem[], selected: string | null) {
+export function shownPanels<P extends Pick<PanelItem, 'id' | 'tab'>>(
+  panels: readonly P[],
+  selected: string | null,
+) {
   const active =
     panels.find((panel) => panel.id === selected) ?? panels.find((panel) => panel.tab !== false)
   return { active, tabs: panels.filter((panel) => panel.tab !== false || panel === active) }
 }
 
-/** The home surface: shown by default, and whenever the chosen surface cannot be. */
 export const HOME = 'agent'
 
-/** Surfaces as the switcher lists them: Agent first, then by `order` and title. A later facet wins an id. */
 export function surfaceItems(records: readonly ExtensionRecord[]): SurfaceItem[] {
   const byId = new Map<string, SurfaceItem>()
   for (const { name, extension, version } of records)
@@ -390,12 +375,6 @@ export function surfaceItems(records: readonly ExtensionRecord[]): SurfaceItem[]
   )
 }
 
-/**
- * Which surface shows. The chosen one (`shell.surface`), else the project's `defaultSurface` when installed, else
- * Agent. While facets still load, a surface not yet installed is `pending`; after that, a chosen surface that is
- * missing falls back to Agent and is named in `missing`. `surface` is undefined only while pending or when even
- * Agent is not installed.
- */
 export function resolveSurface(
   surfaces: readonly SurfaceItem[],
   { chosen, preferred, loading }: { chosen?: string; preferred?: string; loading: boolean },
@@ -408,10 +387,6 @@ export function resolveSurface(
   return { surface: find(HOME), pending: false, missing: chosen }
 }
 
-/**
- * Whether `command` applies in `context`. A `when` that throws hides the command and goes to `report`, so one broken
- * extension cannot take down the palette, shortcuts, or the shell around them.
- */
 export function commandApplies(
   command: CommandItem,
   context: UltimateContext,
@@ -426,22 +401,24 @@ export function commandApplies(
   }
 }
 
-/**
- * The shell's own commands (`base`), then every extension's. A later one wins an id, like surfaces: it takes the place
- * of the command it replaces.
- */
 export function commandItems(
   records: readonly ExtensionRecord[],
   base: readonly CommandItem[] = [],
+  shortcuts: ShortcutMap = {},
 ): CommandItem[] {
   const byId = new Map(base.map((command) => [command.id, command]))
   for (const { name, extension } of records)
     for (const command of extension?.commands ?? [])
       byId.set(command.id, { ...command, extension: name })
-  return [...byId.values()]
+  return [...byId.values()].map((command) => ({
+    ...command,
+    keys: Object.hasOwn(shortcuts, command.id)
+      ? (shortcuts[command.id] ?? undefined)
+      : command.keys,
+    defaultKeys: command.keys,
+  }))
 }
 
-/** Document renderers by kind; the last extension in discovery order wins a kind. */
 export function documentItems(records: readonly ExtensionRecord[]): Map<string, DocumentItem> {
   const byKind = new Map<string, DocumentItem>()
   for (const { name, extension, version } of records)
@@ -469,7 +446,6 @@ export function inboxRenderer(
   return undefined
 }
 
-/** Every renderer of an entry kind, in discovery order: each one wraps the rendering of the one before it. */
 export function entryRenderers(
   records: readonly ExtensionRecord[],
   kind: string,
@@ -480,7 +456,6 @@ export function entryRenderers(
   })
 }
 
-/** Every tool renderer in discovery order: each receives the previous rendering as `core`. */
 export function toolRenderers(
   records: readonly ExtensionRecord[],
   name: string,
@@ -491,7 +466,6 @@ export function toolRenderers(
   })
 }
 
-/** The one-line renderer of tool `name`: the last facet providing it. */
 export function toolLine(records: readonly ExtensionRecord[], name: string) {
   const record = records.findLast((candidate) => candidate.extension?.toolLines?.[name])
   return (
@@ -503,7 +477,6 @@ export function toolLine(records: readonly ExtensionRecord[], name: string) {
   )
 }
 
-/** Every Markdown link renderer in discovery order: each receives the previous rendering as `core`. */
 export function linkRenderers(
   records: readonly ExtensionRecord[],
 ): { extension: string; version: number; component: LinkRenderer }[] {
@@ -513,7 +486,15 @@ export function linkRenderers(
   })
 }
 
-/** Every code block renderer of `language` in discovery order: each receives the previous rendering as `core`. */
+export function inlineCodeRenderers(
+  records: readonly ExtensionRecord[],
+): { extension: string; version: number; component: InlineCodeRenderer }[] {
+  return records.flatMap((record) => {
+    const component = record.extension?.inlineCode
+    return component ? [{ extension: record.name, version: record.version, component }] : []
+  })
+}
+
 export function codeBlockRenderers(
   records: readonly ExtensionRecord[],
   language: string,
@@ -524,18 +505,19 @@ export function codeBlockRenderers(
   })
 }
 
-/** The languages some extension renders code blocks of. */
-export function codeBlockLanguages(records: readonly ExtensionRecord[]): string[] {
-  return [...new Set(records.flatMap((record) => Object.keys(record.extension?.codeBlocks ?? {})))]
-}
-
-/** Message contributions, preserving discovery order and each facet's array order. */
-export function messageItems(
+export function messageItems<
+  C extends 'messageActions' | 'messageDetails' | 'answerLabels' | 'userBubble',
+>(
   records: readonly ExtensionRecord[],
-  contribution: 'messageActions' | 'messageDetails' | 'answerLabels' | 'userBubble',
-) {
+  contribution: C,
+): {
+  key: string
+  extension: string
+  version: ExtensionRecord['version']
+  component: NonNullable<WebExtension[C]>[number]
+}[] {
   return records.flatMap(({ name, extension, version }) =>
-    (extension?.[contribution] ?? []).map((component, index) => ({
+    ((extension?.[contribution] ?? []) as NonNullable<WebExtension[C]>).map((component, index) => ({
       key: `${name}:${index}`,
       extension: name,
       version,
@@ -544,15 +526,9 @@ export function messageItems(
   )
 }
 
-/** The kinds of the root conversation's documents that `compact` contributions read (`docs`), sorted. */
 export const compactDocs = (records: readonly ExtensionRecord[]) =>
   [...new Set(records.flatMap(({ extension }) => extension?.compact?.docs ?? []))].toSorted()
 
-/**
- * Which calls stay visible when `conversation` uses compact mode, or `undefined` when no facet makes it one; `docs` are
- * the root documents of `compactDocs` kinds. A `when` or a call test that throws counts as no and goes to `report`, so
- * one broken extension cannot take down the transcript.
- */
 export function compactTools(
   records: readonly ExtensionRecord[],
   conversation: ConversationSummary | undefined,
@@ -565,7 +541,7 @@ export function compactTools(
       summary?: {
         extension: string
         version: number
-        component: ComponentType<CompactSummaryProps>
+        component: Component<CompactSummaryProps>
       }
     }
   | undefined {
@@ -582,8 +558,7 @@ export function compactTools(
     }
   })
   if (!matching.length) return undefined
-  // Rows that ask the user to act (`attention` renderers) never fold: their calls stay out of runs of work, and the rows
-  // count as thread.
+
   const asks = (kind: 'entries' | 'tools') =>
     new Set(
       records.flatMap(({ extension }) =>
@@ -594,7 +569,7 @@ export function compactTools(
     )
   const askingKinds = asks('entries')
   const askingTools = asks('tools')
-  const asking = (row: CompactRow) =>
+  const rowRequiresAttentionAndCannotFold = (row: CompactRow) =>
     askingKinds.has(row.entry.kind) || row.calls.some((call) => askingTools.has(call.name))
   const tools = matching.flatMap(({ name, compact }) =>
     (compact.tools ?? []).map((tool) => ({ name, tool })),
@@ -619,20 +594,20 @@ export function compactTools(
       }),
     thread: matching.some(({ compact }) => compact.thread)
       ? (row, docs) => {
-          if (asking(row)) return true
+          if (rowRequiresAttentionAndCannotFold(row)) return true
           const verdicts = matching.map(({ name, compact }) => {
             try {
               return compact.thread?.(row, docs) ?? false
             } catch (error) {
               report(name, error)
-              // A broken test keeps the row readable.
-              return true
+
+              const keepRowReadableOnPredicateFailure = true
+              return keepRowReadableOnPredicateFailure
             }
           })
-          // Hidden only when every facet says so: a row any facet shows counts in its stretch.
-          return (
-            verdicts.includes(true) || (verdicts.every((v) => v === 'hidden') ? 'hidden' : false)
-          )
+          if (verdicts.includes(true)) return true
+          const everyFacetHidesRow = verdicts.every((v) => v === 'hidden')
+          return everyFacetHidesRow ? 'hidden' : false
         }
       : undefined,
     summary: matching.flatMap(({ name, version, compact }) =>

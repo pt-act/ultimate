@@ -1,62 +1,86 @@
-/** The `branch` tool: start a lineage branch and send it its first message. */
+import { parseEntryId, parseConversationId } from '../../lib/ids.shared.ts'
 import { bool, num, obj, opt, str } from '@earendil-works/pi-schema'
 import { configure, defineTool, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
-import type { ConversationId } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { definitionAgent, discoverAgents, hostDefaultModel } from '../../lib/agents.ts'
+import {
+  definitionAgent,
+  definitionFamily,
+  agentDefinitions,
+  hostDefault,
+  onFamily,
+} from '../../lib/agents.ts'
+import { Family } from '../models/api.ts'
+import { readFamilies } from '../../lib/families-settings.ts'
 import { LineageApi, Roots } from '../lineage/api.ts'
-import { actingAs } from '../../lib/acting-as.ts'
-import { imagesParameter } from './images.ts'
+import { imagesParameter, resolveImages } from '../../lib/images.ts'
+import type { ImagesRef } from '../../lib/images.ts'
 import { send } from './send.ts'
-import { Started } from './addresses.ts'
+import { parentOf, Started } from './addresses.ts'
+import { safeToRerun } from '../../lib/replay.ts'
 
 export const branchTool = (host: ExtensionHost) =>
   defineTool({
     name: 'branch',
     deferred: true,
     description:
-      "Start a lineage branch. Its answer returns to you as a reply. Give it a title: one short line naming the work (at most 60 characters), shown in the sidebar and the tally until its summary renames it; without one, the prompt's first 80 characters name it.",
+      "Start a lineage branch. Its answer reaches you as its report when it stops. Give it a title: one short line naming the work (at most 60 characters), shown in the sidebar and the tally until its summary renames it; without one, the prompt's first 80 characters name it. family names a model family the coordinator runs on instead of its own.",
     parameters: obj({
       prompt: str({ minLength: 1 }),
       title: opt(str({ minLength: 1, maxLength: 60 })),
       root: opt(num()),
+      family: opt(str({ minLength: 1 })),
       isolated: opt(bool()),
       images: opt(imagesParameter),
     }),
-    // Lineage atomically deduplicates the fork; Sent deduplicates its first message.
-    replay: 'safe',
+    ...safeToRerun(
+      'Lineage atomically deduplicates the fork; Sent deduplicates its first message.',
+    ),
     async execute(input, api, ctx) {
-      const from = await actingAs(host, api.conversationId, ctx)
+      const from = api.conversationId
       let id = await api.memo<number>('branch-id', ctx)
+      let images: ImagesRef | undefined =
+        typeof input.images === 'number' ? parseEntryId(input.images) : input.images
       if (id === undefined) {
+        const parent = await parentOf(host, from, ctx)
+        if (parent !== undefined)
+          throw new Error(
+            `A subagent starts no branch: give your final answer, or message #${parent}.`,
+          )
+        const ref = images
+        if (ref !== undefined)
+          images = (
+            await host.harness().commit((tx) => resolveImages(tx, api.conversationId, ref), ctx)
+          ).entry
         const lineage = host.need(LineageApi)
         const roots = (await host.harness().snapshot(Roots, ROOT_CONVERSATION_ID, ctx))?.roots ?? []
         const root =
-          input.root ??
+          (input.root === undefined ? undefined : parseConversationId(input.root)) ??
           (await lineage.rootOf(api.conversationId, ctx)) ??
           (roots.length === 1 ? roots[0] : undefined)
         if (root === undefined || !roots.includes(root))
           throw new Error(
             `Choose a root. Roots: ${roots.map((candidate) => `#${candidate}`).join(', ') || '(none)'}`,
           )
-        const { definitions } = await discoverAgents(
-          host.ultimateRoot,
-          host.projectRoot,
-          host.userHome,
-          host.modelRuntime,
-        )
-        const coordinator = definitions.find((definition) => definition.name === 'coordinator')
-        if (!coordinator) throw new Error('Missing coordinator definition')
-        // The model and thinking level the definition pins when its provider has a login here, thinking clamped to
-        // what the model supports; without one, the current default model, never the one the root last stored.
-        const rootAgent = await (await host
-          .harness()
-          .conversation(root as ConversationId, ctx))!.agent(ctx)
-        const { model, thinkingLevel, modelTools } = definitionAgent(
+        const { definitions } = await agentDefinitions(host)
+        const definition = definitions.find((candidate) => candidate.name === 'coordinator')
+        if (!definition) throw new Error('Missing coordinator definition')
+        const coordinator =
+          input.family === undefined
+            ? definition
+            : onFamily(
+                definition,
+                input.family,
+                await readFamilies(host.userHome, host.projectRoot),
+                host.modelRuntime.getAvailableSnapshot(),
+              )
+
+        const inheritedRootAgent = await (await host.harness().conversation(root, ctx))!.agent(ctx)
+        const authenticatedOrDefaultAgent = definitionAgent(
           coordinator,
-          { ...rootAgent, model: await hostDefaultModel(host) },
+          { ...inheritedRootAgent, ...(await hostDefault(host)) },
           host.modelRuntime,
         )
+        const { model, thinkingLevel, modelTools, tools } = authenticatedOrDefaultAgent
         const branch = await lineage.branch(
           {
             from: root,
@@ -71,15 +95,20 @@ export const branchTool = (host: ExtensionHost) =>
           },
           ctx,
         )
-        // The fork has no input yet. Its instructions come from the definition; its tools stay inherited, plus the
-        // deferred ones the definition names (an overlay's `addTools: [debug]`).
+
         await host.harness().commit(async (tx) => {
           await configure(tx, branch.id, {
             instructions: coordinator.instructions,
             ...(modelTools && 'add' in modelTools && modelTools.add?.length ? { modelTools } : {}),
+            ...(coordinator.tools || coordinator.denyTools?.length ? { tools } : {}),
           })
           ;(await tx.doc(host.metadata, branch.id)).label = 'coordinator'
-          ;(await tx.doc(Started, branch.id)).by = from
+          ;(await tx.doc(Family, branch.id)).name = definitionFamily(
+            coordinator,
+            authenticatedOrDefaultAgent,
+          )
+          const started = await tx.doc(Started, branch.id)
+          started.by = from
         }, ctx)
         id = await api.memo('branch-id', branch.id, ctx)
       }
@@ -89,29 +118,18 @@ export const branchTool = (host: ExtensionHost) =>
         {
           to: `#${id}`,
           text: input.prompt,
-          reply: true,
-          ...(input.images === undefined ? {} : { images: input.images }),
-          imagesFrom: api.conversationId,
+          ...(images === undefined ? {} : { images }),
         },
         ctx,
         { taskId: api.taskId, callId: api.callId },
       )
-      if (from !== api.conversationId)
-        await host
-          .need(LineageApi)
-          .leaveNote(
-            from,
-            `Side chat #${api.conversationId} started branch #${id}: ${input.prompt.split('\n')[0].slice(0, 160)}`,
-            {
-              from: api.conversationId,
-              requestId: `sidechat:branch:${api.taskId}:${api.callId}`,
-            },
-          )
+      const title = (await host.harness().snapshot(host.metadata, parseConversationId(id), ctx))
+        ?.title
       return {
         output: [
           {
             type: 'text',
-            text: `Branch #${id} started; message ${message} sent.`,
+            text: `Branch #${id}${title ? ` · ${title}` : ''} started; message ${message} sent.`,
           },
         ],
       }

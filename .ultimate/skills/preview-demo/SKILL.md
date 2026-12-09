@@ -26,7 +26,7 @@ node .ultimate/skills/preview-demo/demo.ts stop
 ```
 
 - `--port N` (default 4797) runs several demos side by side. Each port keeps its files in `/tmp/ultimate-demo-<port>/`.
-- `--model provider/id` (default `openai-codex/gpt-6.1-sol`) picks the model every agent runs on.
+- `--model provider/id` (default `openai-codex/gpt-6.2-sol`) picks the model every agent runs on.
 - `project` only prints a fresh copy of the fixture as a git repository, to use somewhere else.
 
 A reset always makes a new project copy and a new home. Never reset the old copy with `git reset` and worktree
@@ -54,7 +54,7 @@ Please start three coordinators in parallel, one each, all small: (1) dark mode 
 
 Then the follow-ups that fit the flow under test, for example:
 
-1. From @ultimate, with the search branch's number from its card: `Ask the search branch (#<id>) via a codemode script that calls message to it (reply: true) whether the search is case-insensitive. Tell me its answer when it comes.`
+1. From @ultimate, with the search branch's number from its card: `Ask the search branch (#<id>) whether the search is case-insensitive. Tell me its answer when it comes.`
 2. Typed into a branch's conversation: `Also make the search case-insensitive.`
 3. `Sort the recipes alphabetically and keep the order when searching.`
 

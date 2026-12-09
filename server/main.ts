@@ -1,4 +1,6 @@
 import { createServer as createHttpServer } from 'node:http'
+import type { IncomingMessage } from 'node:http'
+import { webAliases } from '../lib/web-alias.ts'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve as resolvePath } from 'node:path'
 import { createServer as createViteServer } from 'vite-plus'
@@ -9,31 +11,36 @@ import type { Watch } from './extensions.ts'
 import { prepareHarness } from './harness.ts'
 import type { HostOptions, OpenHost } from './harness.ts'
 import { createSystem } from './system.ts'
-import { emit } from './events.ts'
+import { emit, recordNotice } from './events.ts'
 import { StartedEvent } from '../shared/events.ts'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { ChildMessage, SupervisorMessage } from './supervisor-protocol.ts'
 
-import { alive } from './lock.ts'
+import { alive } from '../lib/lock.ts'
+import { inProcess } from '../lib/errors.shared.ts'
+import { every } from '../lib/timers.shared.ts'
 import { realpath } from 'node:fs/promises'
 import { extensionModules } from './vite-extensions.ts'
 import { createWeb } from './web.ts'
 import { admit, createAccess } from './request-security.ts'
-import { writeProject } from './project.ts'
-import { reportCore } from './supervisor-protocol.ts'
+import { createViewers } from './viewers.ts'
+import { reportCore, settleReacquiredSwap } from './supervisor-protocol.ts'
 import { viteLogger } from './vite-logger.ts'
 import type { Notice } from '../shared/protocol.ts'
 
 const send = (message: ChildMessage) => process.send?.(message)
+const teardown = (step: string) => reportCore({ type: 'teardown', step })
 
-/**
- * Clickjacking: a foreign page must not load the UI in a hidden frame and steer clicks into it (PR #74, #517728).
- * Loopback parents stay allowed: a preview frames another instance on its own port (`extensions/instance/web.tsx`),
- * and the supervisor's app window is `ultimate.localhost`. No `[::1]` entry: CSP rejects a port range on an IPv6
- * literal, and one bad source makes browsers drop the whole directive.
- */
-const frameAncestors =
+const loopbackPreviewFrameAncestors =
   "frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://*.localhost:*"
+
+const responseProtections = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+} as const
+const noStore = { 'Cache-Control': 'no-store' } as const
+const isApi = (request: IncomingMessage) =>
+  new URL(request.url ?? '/', 'http://localhost').pathname.startsWith('/api/')
 
 export interface ServerOptions extends HostOptions {
   port?: number
@@ -46,8 +53,13 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     options.projectRoot ?? process.env.ULTIMATE_PROJECT ?? options.ultimateRoot ?? process.cwd(),
   )
   const events = new Events()
+  let opened: OpenHost | undefined
+  const unrecorded: Notice[] = []
+  const record = (entry: Notice) =>
+    recordNotice(() => opened!.harness, { extension: 'core', ...entry })
   const notice = (entry: Notice) => {
-    events.emit('notice', entry)
+    if (opened) record(entry)
+    else unrecorded.push(entry)
     reportCore({
       type: 'log',
       level: entry.level === 'warning' ? 'warn' : entry.level,
@@ -55,77 +67,95 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
       text: entry.message,
     })
   }
-  const host = await prepareHarness({
-    ...options,
-    ultimateRoot,
-    projectRoot,
-    report: notice,
-  })
+  let web: Awaited<ReturnType<typeof createWeb>> | undefined
+  let webHeldForSwap = false
+  const host = await prepareHarness(
+    { ...options, ultimateRoot, projectRoot, report: notice },
+    () => {
+      webHeldForSwap = true
+      return {
+        drained: web?.settled(),
+        unhold: () => {
+          webHeldForSwap = false
+        },
+      }
+    },
+  )
   let system: Awaited<ReturnType<typeof createSystem>> | undefined
-  // Remote origins (Tailscale's HTTPS URL) usually register after startup and can go away: say each change once.
-  let remote: string[] = []
+  let reportedRemoteOrigins: string[] = []
   const access = createAccess(() => {
     const origins = access.origins()
     for (const origin of origins)
-      if (!remote.includes(origin)) console.log(`Ultimate: ${origin} (remote)`)
-    for (const origin of remote)
+      if (!reportedRemoteOrigins.includes(origin)) console.log(`Ultimate: ${origin} (remote)`)
+    for (const origin of reportedRemoteOrigins)
       if (!origins.includes(origin)) console.log(`Ultimate: ${origin} (remote) is no longer served`)
-    remote = origins
-    // The supervisor's dashboard keeps the current ones on screen; the log lines above are the history.
+    reportedRemoteOrigins = origins
     reportCore({ type: 'access', origins })
     void system
       ?.changed()
       .catch((error: unknown) => console.error('Publishing access changes failed:', error))
   })
   let api: Awaited<ReturnType<typeof createApi>> | undefined
-  let web: Awaited<ReturnType<typeof createWeb>> | undefined
   const http = createHttpServer((request, response) => {
-    void (async () => {
-      const port =
-        new URL(
-          options.publicUrl ??
-            `http://127.0.0.1:${(http.address() as import('node:net').AddressInfo).port}`,
-        ).port || '80'
-      if (!(await admit(request, port, access.rules))) {
-        response.writeHead(403)
-        response.end('Forbidden')
-        return
-      }
-      if (!api) {
-        response.writeHead(503)
-        response.end('Preparing')
-        return
-      }
-      response.setHeader('Content-Security-Policy', frameAncestors)
-      if (await api.handle(request, response)) return
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
-        response.writeHead(405)
-        response.end()
-        return
-      }
-      await web!.handle(request, response)
-    })().catch(() => {
-      if (!response.headersSent) response.writeHead(500)
-      response.end('Internal server error')
-    })
+    inProcess(
+      'a request handler: the HTTP response dies with the process',
+      (async () => {
+        const port =
+          new URL(
+            options.publicUrl ??
+              `http://127.0.0.1:${(http.address() as import('node:net').AddressInfo).port}`,
+          ).port || '80'
+        if (!(await admit(request, port, access.rules))) {
+          response.writeHead(403)
+          response.end('Forbidden')
+          return
+        }
+        if (!api) {
+          response.writeHead(503)
+          response.end('Preparing')
+          return
+        }
+        const tailnetFrameAncestors = access.origins().flatMap((origin) => {
+          const { protocol, hostname } = new URL(origin)
+          return protocol === 'https:' && /^[a-z0-9.-]+$/.test(hostname)
+            ? [`https://${hostname}:*`]
+            : []
+        })
+        response.setHeader(
+          'Content-Security-Policy',
+          [loopbackPreviewFrameAncestors, ...tailnetFrameAncestors].join(' '),
+        )
+        for (const [name, value] of Object.entries(responseProtections))
+          response.setHeader(name, value)
+        if (isApi(request))
+          for (const [name, value] of Object.entries(noStore)) response.setHeader(name, value)
+        if (await api.handle(request, response)) return
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405)
+          response.end()
+          return
+        }
+        await web!.handle(request, response)
+      })().catch(() => {
+        if (!response.headersSent) response.writeHead(500)
+        response.end('Internal server error')
+      }),
+    )
   })
-  // A vite.config.ts change restarts Vite with a new watcher; listeners move to each new one.
   const restarted = new Set<(watcher: ViteDevServer['watcher']) => void>()
   reportCore({ type: 'web', state: 'preparing' })
-  // Vite only loads the server facets (`ssrLoadModule`) and watches the sources: the browser gets a production bundle
-  // (web.ts). It serves no page, holds no client socket and optimizes no browser dependencies.
   const vite = await createViteServer({
     customLogger: viteLogger(),
     clearScreen: false,
     configFile: resolvePath(ultimateRoot, 'vite.config.ts'),
+    configLoader: 'native',
     root: resolvePath(ultimateRoot, 'web'),
     server: { middlewareMode: true, hmr: false, ws: false },
     appType: 'custom',
     optimizeDeps: { noDiscovery: true, include: [] },
     cacheDir: resolvePath(host.home, 'vite'),
-    resolve: { alias: { '@': resolvePath(ultimateRoot, 'web/src') } },
+    resolve: { alias: webAliases(ultimateRoot) },
     plugins: [
-      // Server facets outside the Ultimate root resolve its packages through it.
       extensionModules(ultimateRoot, projectRoot, host.userHome),
       {
         name: 'ultimate:watchers',
@@ -135,10 +165,12 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
       },
     ],
   })
-  // Without HMR Vite does not restart itself for a config change: a new config means a new module graph and watcher.
-  const onConfig = (file: string) => {
+  const restartViteOnConfigChangeWithoutHmr = (file: string) => {
     if (file === vite.config.configFile)
-      vite.restart().catch((error: unknown) => console.error('Restarting Vite failed:', error))
+      inProcess(
+        'the Vite server belongs to this process',
+        vite.restart().catch((error: unknown) => console.error('Restarting Vite failed:', error)),
+      )
   }
   const watch: Watch = (attach) => {
     let detach = attach(vite.watcher)
@@ -153,28 +185,31 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     }
   }
   watch((watcher) => {
-    watcher.on('change', onConfig)
-    return () => watcher.off('change', onConfig)
+    watcher.on('change', restartViteOnConfigChangeWithoutHmr)
+    return () => watcher.off('change', restartViteOnConfigChangeWithoutHmr)
   })
-  let opened: OpenHost | undefined
   const processInfo: { activationError?: string } = {}
-  // go and release each finish before the next starts.
-  let switching = Promise.resolve()
+  let settledGoOrRelease = Promise.resolve()
   const serial = <T>(task: () => Promise<T>) => {
-    const next = switching.then(task)
-    // The caller gets the failure; the queue only waits for the task to settle.
-    switching = next.then(
+    const next = settledGoOrRelease.then(task)
+    settledGoOrRelease = next.then(
       () => undefined,
       () => undefined,
     )
     return next
   }
+  const viewers = createViewers(
+    () => api?.viewersChanged(),
+    (error) =>
+      notice({ level: 'error', message: `Naming this page's viewer failed: ${String(error)}` }),
+  )
   const extensions = await loadExtensions(
     vite,
     host,
     () => system?.changed(),
     {
       access,
+      viewers,
       harness: () => {
         if (!opened) throw new Error('Harness is not open')
         return opened.harness
@@ -195,6 +230,8 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     userHome: host.userHome,
     home: host.home,
     watch,
+    before: () => extensions.prepareLoadBestEffort(),
+    held: () => webHeldForSwap || extensions.heldForNewCore(),
     pages: () => api?.pages() ?? 0,
     changed: () => void system?.changed(),
     notice: (message) => notice({ level: 'error', message }),
@@ -220,9 +257,9 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     access.origins,
     () => web.info(),
   )
-  /** Serve the opened harness: the `onOpen` callbacks, then the API. */
-  const serve = async (harness: OpenHost) => {
+  const openExtensionsThenServeApi = async (harness: OpenHost) => {
     opened = harness
+    for (const entry of unrecorded.splice(0)) record(entry)
     await harness.harness.commit(
       (tx) =>
         emit(tx, StartedEvent, {
@@ -233,7 +270,9 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     )
     await extensions.opened()
     await system.changed()
-    api = await createApi(host, harness, events, system, extensions, access)
+    api = await createApi(host, harness, events, system, extensions, access, viewers, () =>
+      web.pageConnected(),
+    )
     harness.harness.resume()
     return { ...harness, api, system }
   }
@@ -246,38 +285,55 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     url,
     port: address.port,
     web,
-    release: () =>
-      serial(async () => {
-        if (opened) await extensions.released()
+    release: () => {
+      teardown('waiting for the previous lifecycle step')
+      return serial(async () => {
+        webHeldForSwap = true
+        if (opened) await extensions.released(teardown)
+        teardown('closing the API')
         await api?.close()
         api = undefined
         http.closeAllConnections()
+        teardown('closing the Harness')
         await opened?.close()
         opened = undefined
         reportCore({ type: 'web', state: 'stopped' })
-      }),
-    /** Open storage and serve. */
+      })
+    },
     go: (activationError?: string) =>
       serial(async () => {
         processInfo.activationError = activationError
-        await writeProject(host.home, host.projectRoot)
-        const served = await serve(await host.open(false))
+        const swappedIn = !!process.env.ULTIMATE_PREVIOUS_BUILD && activationError === undefined
+        const served = await openExtensionsThenServeApi(await host.open(false, swappedIn))
+        webHeldForSwap = false
         reportCore({ type: 'web', state: 'ready' })
         return served
       }),
-    async close() {
-      const stopped = new Promise<void>((resolve, reject) =>
-        http.close((error) => (error ? reject(error) : resolve())),
-      )
-      await api?.close()
-      await extensions.close()
-      await web?.close()
-      await system?.close()
-      await vite.close()
-      reportCore({ type: 'web', state: 'stopped' })
-      http.closeAllConnections()
-      await stopped
-      await opened?.close()
+    close() {
+      extensions.stopWatching()
+      teardown('waiting for the previous lifecycle step')
+      return serial(async () => {
+        const stopped = new Promise<void>((resolve, reject) =>
+          http.close((error) => (error ? reject(error) : resolve())),
+        )
+        if (opened) await extensions.released(teardown)
+        teardown('closing the API')
+        await api?.close()
+        teardown('closing the Harness')
+        await opened?.close()
+        opened = undefined
+        await extensions.close(teardown)
+        teardown('closing the web build')
+        await web?.close()
+        await system?.close()
+        await vite.close()
+        teardown('flushing telemetry')
+        await host.closeTelemetry()
+        reportCore({ type: 'web', state: 'stopped' })
+        http.closeAllConnections()
+        teardown('closing open connections')
+        await stopped
+      })
     },
   }
 }
@@ -291,48 +347,78 @@ if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.met
   if (process.env.ULTIMATE_INSTANCE_OWNER) {
     const owner = Number(process.env.ULTIMATE_INSTANCE_OWNER)
     if (!Number.isSafeInteger(owner) || owner < 1) throw new Error('Invalid instance owner')
-    setInterval(() => {
-      if (!alive(owner)) process.exit(0)
-    }, 500).unref()
-  }
-  let server: Awaited<ReturnType<typeof prepareServer>> | undefined
-  let closing: Promise<void> | undefined
-  // Every caller waits for the one close: under systemd the child gets SIGTERM and then the supervisor's `exit`, and
-  // exiting on the second while the first still tears down (the Tailscale mapping) would cut it short.
-  const close = () => (closing ??= Promise.resolve(server?.close()))
-  const shutdown = () => {
-    void close().then(
-      () => process.exit(0),
-      (error: unknown) => {
-        console.error('Server shutdown failed:', error)
-        process.exit(1)
+    every(
+      500,
+      () => {
+        if (!alive(owner)) process.exit(0)
       },
+      { unref: true },
     )
   }
-  process.on('SIGINT', shutdown)
-  process.on('SIGTERM', shutdown)
+  let server: Awaited<ReturnType<typeof prepareServer>> | undefined
+  const exitWhenStorageFails = ({ harness }: OpenHost) => {
+    inProcess(
+      'a failed Harness ends this process; the supervisor starts a new core',
+      harness.closed.then((end) => {
+        if (end.kind !== 'failed') return
+        const text = `Storage failed, so the Harness closed; exiting for a fresh core: ${String(end.error)}`
+        console.error(text)
+        reportCore({ type: 'log', level: 'error', source: 'core', text })
+        process.exit(1)
+      }),
+    )
+  }
+  let sharedTeardown: Promise<void> | undefined
+  const close = () => (sharedTeardown ??= Promise.resolve(server?.close()))
+  const shutdown = () => {
+    inProcess(
+      'shutdown only closes this process',
+      close().then(
+        () => process.exit(0),
+        (error: unknown) => {
+          console.error('Server shutdown failed:', error)
+          process.exit(1)
+        },
+      ),
+    )
+  }
   if (process.env.ULTIMATE_SUPERVISED === '1' && process.send) {
+    const refuse = (signal: NodeJS.Signals) =>
+      reportCore({
+        type: 'log',
+        level: 'warn',
+        source: 'core',
+        text: `Ignored ${signal} sent to core pid ${process.pid}: the supervisor stops its core itself. Either Ultimate is stopping through its service (the signal went to the whole group), or a process outside it killed by port or name`,
+      })
+    process.on('SIGINT', refuse)
+    process.on('SIGTERM', refuse)
     try {
       server = await prepareServer({ port: 0, publicUrl: process.env.ULTIMATE_PUBLIC_URL })
       process.on('message', (message: SupervisorMessage) => {
-        void (async () => {
-          if (message.type === 'go' || message.type === 'reacquire') {
-            await server!.go(message.type === 'reacquire' ? message.error : undefined)
-            send({ type: 'ready' })
-          }
-          if (message.type === 'release') {
-            await server!.release()
-            send({ type: 'released' })
-          }
-          if (message.type === 'exit') {
-            await close()
-            process.exit(0)
-          }
-        })().catch((error) => {
-          send({ type: 'failed', error: String(error) })
-          console.error(error)
-          process.exit(1)
-        })
+        inProcess(
+          'the supervisor message controls this process lifecycle',
+          (async () => {
+            if (message.type === 'go' || message.type === 'reacquire') {
+              exitWhenStorageFails(
+                await server!.go(message.type === 'reacquire' ? message.error : undefined),
+              )
+              send({ type: 'ready' })
+              if (message.type === 'reacquire') settleReacquiredSwap(message.error)
+            }
+            if (message.type === 'release') {
+              await server!.release()
+              send({ type: 'released', requestId: message.requestId })
+            }
+            if (message.type === 'exit') {
+              await close()
+              process.exit(0)
+            }
+          })().catch((error) => {
+            send({ type: 'failed', error: String(error) })
+            console.error(error)
+            process.exit(1)
+          }),
+        )
       })
       process.on('disconnect', shutdown)
       send({ type: 'prepared', port: server.port })
@@ -342,8 +428,10 @@ if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.met
       process.exit(1)
     }
   } else {
+    process.on('SIGINT', shutdown)
+    process.on('SIGTERM', shutdown)
     server = await prepareServer()
-    await server.go()
+    exitWhenStorageFails(await server.go())
     console.log(`Ultimate: ${server.url}`)
   }
 }

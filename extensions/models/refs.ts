@@ -17,10 +17,10 @@ export type LoginFlow = {
   error?: string
 }
 
-/** The login flows started from a conversation, by flow id, on that conversation; finished ones are kept for a while. */
+/** The login flows by flow id, on the root conversation (logins are machine-wide); finished ones are kept for a while. */
 export const LoginDoc = docRef<{ flows: Record<string, LoginFlow> }>('models.login')
 
-/** `{ provider, type }` → `{ flowId }`: start logging in to `provider` for the calling conversation. */
+/** `{ provider, type }` → `{ flowId }`: start logging in to `provider`; its flow appears in `LoginDoc` on the root. */
 export const LoginAction = actionRef<{ provider: string; type: AuthType }, { flowId: string }>(
   'models',
   'login',
@@ -31,6 +31,15 @@ export const AnswerAction = actionRef<{ flowId: string; value: string }, null>('
 export const CancelAction = actionRef<{ flowId: string }, null>('models', 'cancel')
 /** `{ provider }` → null: remove the provider's stored credential, which Pi shares. */
 export const LogoutAction = actionRef<{ provider: string }, null>('models', 'logout')
+/**
+ * null → `{ errors }`: fetch every provider's model catalog from pi.dev now, as `pi update --models` does, so a model
+ * released after the installed Pi shows up without an npm release. `errors` maps each provider whose fetch failed to
+ * its message.
+ */
+export const RefreshCatalogAction = actionRef<null, { errors: Record<string, string> }>(
+  'models',
+  'refreshCatalog',
+)
 
 /**
  * A `models.fallback` entry: the conversation's model (`provider/id`) had no login here, so its next run switched to
@@ -45,6 +54,16 @@ export type Fallback = { from: string; to?: string; reason: 'same' | 'pin' | 'de
  */
 export const LoginChanged = defineEvent<{ provider: string }>('models.login-changed')
 
+/**
+ * The family a conversation runs as, on that conversation: the one its definition or the `branch` call named when it
+ * started, or the one picked for it in the model picker; null when nothing named one. Two families can share a model, so
+ * the model alone never says which. The label shows it with the model the conversation actually runs (a preview runs
+ * every family on one model).
+ */
+export const FamilyDoc = docRef<{ name: string | null }>('models.family')
+/** `{ family }` → null: record the family the calling conversation now runs as (null: none, a model picked by id). */
+export const SetFamilyAction = actionRef<{ family: string | null }, null>('models', 'setFamily')
+
 /** One model family as the Agents panel shows it. */
 export type FamilyView = {
   name: string
@@ -56,7 +75,7 @@ export type FamilyView = {
   follows?: string
   followsThinking?: ModelThinkingLevel
   builtin: boolean
-  /** The project's settings set something of it, over the user's. */
+  /** A value from the project's settings is in effect for it: one the person's own families for the project don't set. */
   project?: true
 }
 
@@ -84,7 +103,7 @@ export type FamiliesView = {
   users: FamilyUser[]
   /** The saved feature assignments; the project's team settings may add more. */
   assign: Record<string, string>
-  /** Whose families these are: this project's own, the most recently saved ones, or the built-in ones. */
+  /** Whose families these are: this project's own, the first saved ones (`recent`), or the built-in ones. */
   from: 'project' | 'recent' | 'builtin'
   /** Settings problems: a `modelFamilies` layer that fails to parse counts as empty. */
   errors: string[]
@@ -101,7 +120,13 @@ export type SaveFamilies = {
   unpin: string[]
 }
 /**
- * Save this project's families, also as the most recent ones new projects start from. Conversations started after it
- * use them; open ones keep their model.
+ * Save this project's families; the first save is also the start for projects without their own. Conversations
+ * started after it use them; open ones keep their model.
  */
 export const SaveFamiliesAction = actionRef<SaveFamilies, null>('models', 'saveFamilies')
+
+/**
+ * `{ model }` (`provider/id`) → null: make it the default family's model, at the recommended thinking level, and run
+ * the calling conversation on that family. Get ready's Continue calls it, so the first branch starts on the choice.
+ */
+export const SetDefaultAction = actionRef<{ model: string }, null>('models', 'setDefault')

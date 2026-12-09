@@ -1,300 +1,176 @@
-# Messages
-
 Durable messages between conversations, standing agents and the user. Built in and on by default.
+
+## The model
+
+Ultimate's agents talk in five ways. Only two have a path back, a child's report and the user's answer, so no answer
+reaches anyone twice.
+
+1. **The one report.** A subagent or a branch is an async call. Its final answer is its one report to whoever
+   started it: delivered once, durably, with the guarantees of a tool result. Every run reports exactly once,
+   including a run that failed, one a person stopped and one that ended without text. The caller's own `subagent stop`
+   is the one exception: its tool result is the answer.
+2. **Messages between agents only steer or queue.** `message` to another agent changes what it is doing (steer) or
+   what it does next (queue), in every direction: down to a child, up to a parent or starter, and between peers. It
+   opens no reply path: a child's answer comes back as its report, anyone else's as a message of its own, or not at
+   all. A child that needs a decision puts the question in its final answer.
+3. **`ask` is the one way to reach the user.** An agent asks the user a decision with an answer card in its own
+   conversation. A run's final answer goes to the user who typed, and up to the starter as the child's report.
+4. **Automations are a run that writes a script.** A watcher writes a script that watches something; each `FIRE` is an
+   input to the automation's subscribers, and nothing else. What a subscriber does with it is its own run.
+5. **Other projects.** One project's @ultimate reaches another's with `tell`, and only @ultimate crosses. A `tell` is
+   one-way: an answer comes back as the other side's own one-way `tell`. Guarantees hold inside one Ultimate; across
+   machines they are left out to keep it simple.
+
+### Observed live
+
+Beyond the tests, these paths were seen working in real use:
+
+- **Conclusion wake:** a branch concluded by the user woke its starter once, naming who concluded it (#1230068,
+  entries 1311550–1311553).
+- **One-way tells between projects:** another project's agent fact-checked with a one-way tell and got its answer back
+  as the other side's own tell.
+- **Report dedupe:** a report submitted a second time under its `subagent-answer:<answer>` request id leaves one
+  `subagents.report` in the caller (a throwaway test on `subagents.test.ts`'s `gatedFixture`, 2026-12-01).
+- **Old→new tell refusal:** a `remote` action with `reply: true`, as an Ultimate from before one-way tells sends it,
+  posted to a running instance fails with HTTP 500 and `… takes only one-way tells: update Ultimate on <machine>, or
+  tell with reply: false.`, which the sender's `postAction` turns into a failed tell (2026-12-01).
 
 ## Messaging
 
-`message { to, text, reply?: true, steer?, images? }` returns the message id immediately. `images` forwards
-images from the sender's own conversation, since a model cannot produce image bytes: `'latest'` takes the newest
-entry with images (a pasted input or a tool result such as a screenshot, searching the whole history), a number names
-that entry. The reference resolves when the message is admitted (at most
-`maxImages`, each at most `maxImageBytes`; unknown entries or entries without images are refused); the log records
-`images: { entry, count }`, and delivery attaches that entry's images to the recipient's input, so a replay attaches
-the same ones. `branch` takes the same `images` for its first message. @ultimate's messages to the user carry them
-too: its bubble shows that entry's images as thumbnails that open full size.
-Address a conversation
-as `#123` or `123`, or a standing agent as `@name`. The lander runs no model and takes no messages.
-Only the `ultimate` resident's standing conversation and branches (conversations `branch` started) may message `user`; subagents and side chats are refused.
-Self-messages, unknown conversations and tallies are refused; use `note` for a tally. Unknown standing names list
-the valid ones. Standing agents are resolved and configured through the `subagents` service at delivery admission.
-Each post emits `board.sent` `{ message, from, to, reply, steer }` (`MessageSent`) in the posting commit, never the
-text; replies are no posts and emit nothing.
+`message { to, text, steer?, images? }` returns the message id at once. Address a conversation as
+`#123` or `123`, or a standing agent as `@name`.
 
-An idle recipient wakes. A busy one receives a follow-up after its current run, or steering during that run with
-`steer: true`. `steer` defaults to `true` for @ultimate's messages, to any recipient including standing agents, and
-to `false` for everyone else; an explicit value always wins. The typed `board.message` input identifies its sender and explains where its answer goes. Its `delivery`
-field records `steer` or `followUp`.
-The answer returns as `board.reply`, steering the sender. An unanswered input produces a failure reply instead.
-Answer directly rather than messaging the sender. A reply-enabled agent message back to a sender whose
-reply-enabled message the agent has received and not answered becomes that answer: in one commit `send()` marks the
-original `answered`, appends the reply (`re`, `reply: false`, its `images`, its `call`) and starts the delivery task
-in its reply phase; its `steer` and `reply` flags are ignored. The original's delivery then sees it answered and keeps
-the final answer local, and the tool returns `Sent as your answer to message N.` with `terminate`, so the run ends
-without restating it. A replayed call finds the reply through the `board.sent` receipt and memo, so it is sent once.
-`reply: false` updates and other recipients are unaffected. @ultimate's message to `user` is never refused for an
-owed answer: while a user's message it has read is open, the message answers it (marked `answered`, the new one
-names it in `re`, its delivery keeps the final answer local) and, with `questions`, stays open itself, so a
-conversation such as the onboarding walkthrough can ask one card after another. A message still queued is unread
-and is never treated as owed: a message to its sender then goes as a new message, and the queued one gets its own
-turn and its own answer.
-A subagent (a conversation its parent lists in `ultimate.subagents`) may message only that parent, so its work reaches
-the user through its coordinator; its prompt says so. Automation runs and top-level conversations may message any
-agent; only @ultimate and branches may message the user.
-`reply: false` is one-way: it wakes the recipient without returning an answer, and its model text says the
-answer is not sent. The log records its answering assistant entry in `answer` while keeping state `delivered`;
-no reply is appended.
+- **Who may message whom.** Agents reach the user only through their own conversation (the final answer, and `ask`),
+  so `to: 'user'` is refused. A subagent may message only its parent. Self-messages, unknown conversations, tallies
+  (use `note`) and the lander are refused; an unknown standing name lists the valid ones, and an id from a closed
+  chapter names that chapter and the `subagents` `continue` action that reaches it.
+- **Delivery.** An idle recipient wakes. A busy one gets a follow-up after its current run, or steering with
+  `steer: true` (the default for @ultimate's messages and a parent's to its own subagent, as with `subagent message`). A message to a concluded conversation resumes it.
+- **Answers.** A message between agents is one-way: no answer comes back from it. `reply: false` is accepted and
+  changes nothing; `reply: true` is refused with an error that names the one-way way (send, end the turn, and the
+  answer arrives as a message from the recipient, or as its report when the sender started it). A parent's message to its
+  own subagent, or a starter's to its branch (the branch's first message included), is answered by the child's next
+  final answer as its report (`subagents.report`, or the branch's report below). Messages to and from the user (`ask`,
+  answer cards) still carry replies; a `tell` to another project is one-way too.
+- **Images.** `images` forwards images from the sender's conversation: `'latest'` takes the newest entry with images in
+  the current turn and fails when there is none; an entry id names an older one. At most `maxImages`, each at most
+  `maxImageBytes` (`shared/protocol.ts`). `branch` takes `images` for its first message too, and the `subagent` tool
+  uses the same resolution (`lib/images.ts`).
 
-### Waking upward: notes and reports
+### Notes, reports and routing
 
-One rule decides whether talking upward wakes anyone, from state rather than text: **a one-way message to the
-conversation that started you is a note, and stopping with nothing under way is your report.**
+- **Notes.** A one-way message from a subagent to its parent, or from a branch to its starter (`board.started`), is a
+  note (`delivery: 'note'`): it starts no run, and the recipient reads it with its next request.
+- **Reports.** After each run of a branch, its final answer goes to its starter. When nothing of the branch is under
+  way (run, queued input, busy subagent, pending submission, open question to the user) it wakes
+  the starter as a report; otherwise it goes as a note, since the branch will run again. A branch that was concluded
+  and that the user reopened by talking to it (typing, a diff review, a card answer) answers them as notes, so the
+  starter doesn't wake to conclude it again; an input from anyone else reports as before. A branch that the user or
+  another agent concludes (not its starter, not the lander) reports once that it was concluded and by whom, naming
+  `ultimate.entries(id)`, unless its starter is concluded too.
+- **Nothing goes back down.** The primary agent's final answer reaches no branch: it weighs in on a branch with
+  `message`, which wakes or steers it.
+- **Everything else wakes:** messages from anyone who is not the recipient's child or branch.
 
-- **Notes.** A one-way message from a subagent to its parent, or from a branch to its starter (the conversation that
-  called `branch`, kept in the branch's `board.started`), is a `board.message` write with `delivery: 'note'` and no
-  `input` flag. It starts no run; the recipient reads it with its next model request. The note's delivery decision is
-  saved in the task input for replay.
-- **Reports.** After each run of a branch, a background `board.route` task (one per generation, from an `onYield`
-  hook) looks at its final answer. The answer to the starter's reply-enabled message already returns as that
-  message's reply, so it is skipped, as are empty, failed and aborted answers. So is a run whose every input was
-  another conversation's reply-enabled message (a sibling branch's, a subagent's question): its answer goes back to
-  them only. If that run left the branch with nothing under way and the starter's latest message from it was a note,
-  that note's text goes again as the report, so the starter still wakes. Otherwise, if nothing of the branch is
-  still under way (no run or queued input in it or a subagent at any depth, no subagent report or waking `notify`
-  on its way, no submission in the lander's queue or a failure being reported, no reply-enabled message of its own
-  still waiting), the answer goes to the starter as a one-way message with
-  `report: true`, which wakes it as a follow-up. While something is still under way it goes as a note: the branch
-  will run again when that work wakes it. A landing ends a branch's work without a run: the lander concludes it
-  unless `underway` says otherwise and wakes the starter itself (`extensions/workspaces/README.md`), asking through
-  the `workspaces.branches` extension point that this extension provides (`starter`, `underway`).
-- **Everything else wakes.** Reply-enabled messages, and one-way messages from anyone who is not the recipient's
-  child or branch (another branch, an automation's escalation, another project's Ultimate), are inputs.
-- **Answers back down.** The primary agent's runs get a `board.route` task too (`down`). When every input of the run
-  was a reply or one-way message (a report) from branches it started, its final answer goes to each of them that is
-  not concluded and that the run sent no message, as a one-way message with `routed: true`, which wakes it. So a
-  weigh-in reaches the branch whether its decisions came as the reply to the branch's first message or as a later
-  report. A reply steers a busy starter, so replies arriving close together share one run: each branch in it gets the
-  answer, prefixed with which branches it answers together, or one would wait on it forever. User input, notes and
-  landing cards in the run route nothing, and a message to the user ends the run without a final answer.
+Routing cannot loop: answers go only up, to the starter.
 
-Routing cannot loop: a branch's report that answers only routed messages carries `echo: true`, and the starter's
-answer to an echo stays local, so it goes back and forth at most once without an explicit `message`. Request id
-`route:<answer entry>` (`route:<answer entry>:<branch>` going down) deduplicates delivery in the sender's `board.requests`, so a restart never sends an answer
-twice.
+### Waits
 
-A branch whose latest report, or reply to the starter's message (marked `awaits` when appended, since only a branch the
-replied-to conversation started gets its answer routed down; a standing agent's reply awaits nothing), came after the
-starter's latest message to it shows
-as `awaiting @ultimate` (`conversationState` in `data.tsx`), as does one with a reply-enabled message to @ultimate
-still open; @ultimate messaging the branch (a routed answer included), or concluding it, clears it.
+A conversation's wait is derived from existing records, in order: work, an open user question, a subscribed timer (the
+`WaitTimers` point, which automations provides). Rows name it (`waits on <timer> · <time>`). A branch that only
+reported, or @ultimate after a tell, waits on nothing.
 
-Sending to `user` writes a message
-shown in the sender's transcript; it starts no run. A branch's reply-expected message to `user` also writes a
-`board.asked` pointer into @ultimate's conversation (an attention card: who asks, the first question, Open; it turns
-`answered` with the answer once the user replies), and the user's answer or dismissal writes a `board.answered` note
-there with the answer text: both are writes, so @ultimate reads them with its next input and no run starts.
-A branch with an open question to the user shows as `waits on you`. For @ultimate, the message is its answer: a direct `message` call to
-`user` returns `terminate`, so the run ends without a final answer that would restate it, when every call of that
-tool round does so. It does not while a reply-enabled message @ultimate has read is still open, so that reply is
-still answered; codemode's nested calls never end the run.
-A reply-enabled message to `user` stays open, and its sender shows as awaiting reply, until the user answers that
-message: a user Reply with `re` (an answer card, or a typed Reply) marks only that message answered, in the reply's
-commit. Plain input, new posts and answers to other questions leave it open. The service's `dismiss` closes it as
-`dismissed` instead, with a one-way user note to the sender (`re`, delivered as a note: no run starts) in the same
-commit. When the user decides a question in @ultimate's chat instead, @ultimate settles it for them with the `settle`
-action (see Actions): the same answer or dismissal, recorded with `via`, so the card reads "@ultimate answered for you"
-with a link to the user's message, and the pointer "answered for you".
+## Asking the user
 
-While the sender has questions open, the input that starts its next run goes in after a `board.open` entry, placed
-by the patched `beforeInput` hook in the input's commit: one user-role line listing each open message's id, first
-line and age. @ultimate's lists every open question to the user, each with its asker, and names `settle`. It renders nothing in the transcript. It is per input rather than a system-prompt section, so the
-prompt stays cached; nothing is added while nothing is open.
+`ask { text, questions, images? }` asks the user with an answer card in the caller's own conversation and is the
+run's final answer; any conversation except a subagent may call it. It stores a reply-expected message to `user` and
+ends the run after its tool round, even beside other calls (an `afterTools` hook returns `{ terminate: true }`). Routing
+reads the ask's `text` as the run's answer (`answer.ts`), so it goes where the run's final answer goes. A codemode script
+cannot call it, since a script cannot end the run. While a user message it has read is open, @ultimate's ask answers it
+and stays open, so it can ask one card after another.
 
-A reply-expected agent message to `user` may carry `questions` (the `message` tool's argument, checked in
-`questions.ts`; refused ones come back as the tool's error naming the question). The sender's outgoing `message` card
-in its transcript shows them under the message body while it is open, as the questions extension's answer card. Its
-user-only `answer` action posts a normal user reply with `re` and the answers in the message's numbering, waking the
-sender. Its admission atomically checks that the original message is still open, preventing duplicate replies. See
-[Questions](../questions/README.md).
+The message stays open until the user answers it: the answer card, or a typed Reply, whose input reads
+`Answer to message N:` so the asker never guesses which card it answers. Dismissing it sends the sender a one-way
+note.
 
-A link `/?conversation=<c>&message=<m>`, such as a notification's (`m` is the message's id in the log, `c` the
-conversation that asked), opens at that question: while it is still open, the page shows the Agent surface with its
-card at the top of the view, as `messages:open {conversation, message}` does, then drops `message` from the address so
-a reload does not jump again. An unknown, answered or dismissed message, or one another conversation asked, only
-opens the conversation.
+**One open card per asker.** A conversation that is not a standing agent has at most one open question: its next `ask`
+closes the open one in the same commit (`state: 'dismissed'`, `closed: { replacedBy }`), and the ask's result names it.
+The replaced card leaves the Inbox and every count but stays answerable, so an answer the user was sending still
+arrives, read as `Answer to message N, which your message M replaced:`. Standing agents keep several, since
+@ultimate's cards cover different branches. When conversations are concluded, the `Concluded` reactor closes their open
+and replaced questions (`closed: { concluded: true }`) without a note, so nothing of theirs waits in the Inbox. A branch's question also puts an attention pointer (`board.asked`) in the conversation of the standing agent that
+started it (@ultimate when a coordinator or side chat started it), and the answer a `board.answered` note there;
+neither starts a run. While a sender has questions open, its next input is preceded by a `board.open` line listing
+them. `questions` render as the [questions](../questions/README.md) extension's answer card.
 
-In the sender's transcript a `message` call renders as an outgoing card: recipient, one-way or expects reply, and
-the message's live state from the messages log (sending, delivered, awaiting reply, awaiting your reply, answered,
-failed, stopped by the user), with an Open link to the recipient's entry. A `branch` call renders as a branch-start card: the branch's
-feature and title, its root, isolated or shared, working or reported back, an Open link to its first input, and
-the prompt. Failed calls of either tool keep the generic tool card with their error.
+`/?conversation=<c>&message=<m>` (a notification's link) opens at that question while it is open, as
+`messages:open {conversation, message}` does.
 
-The message tool is replay-safe: it memoizes the sent id. A task-scoped `board.sent` receipt commits with the
-message and delivery task, preventing a duplicate even if interrupted before the memo is saved.
-Delivery is a background durable task owned by the root conversation. Stable request ids (`board:<id>` and
-`board-reply:<reply-id>`) deduplicate submissions across reopen. Recording the answer, appending its reply and
-advancing the task checkpoint happen in one transaction. A reopened task resumes that checkpoint, so both a
-placed input awaiting an answer and a recorded answer awaiting delivery survive without duplicate replies.
-One-way input deliveries also wait for the answer; recording it and completing the task commit together.
-Note deliveries complete after placement, without waiting for an answer.
-A delivery that triage, before its removal, had already written as context (`board:<id>` or `board-reply:<id>` is a
-write) resumes with one short `board-wake:<id>` input after it, so the recipient still wakes once.
-When the recipient's input hooks refuse placement, the message becomes `failed` with `error` naming the cause, and
-the task completes instead of faulting with the message stuck in `sent`. A reply-enabled message whose recipient ends
-its run without an answer gets a reply in its place: `stopped` when the run or its queued input was aborted (a person
-pressed Stop; the reply reads `was stopped by the user before it answered` and the sender's input says `(stopped)`),
-`failed` for anything else (a crash, a provider error, an empty answer). A message to a concluded conversation is
-delivered like any other: its input resumes it, and its next request recreates a released checkout.
+## Branches
 
-## Ultimate and branches
-
-Talk to `@ultimate` in its own conversation to start and steer work, using the first sidebar row (on phones, the top-bar @ultimate button). It is the built-in standing orchestrator, not a coding worker.
-Model-facing messages identify standing senders as `#12 (@ultimate)`; ordinary
-conversations stay `#id`, and user replies say `user`. Before delivery, standing recipients are refreshed from their
-current definitions, including numeric-address messages and automatic replies.
-
-The deferred `branch { prompt, title?, root?, isolated?: true }` tool is offered only to definitions that name it.
-`title` (one line, at most 60 characters) names the branch in the sidebar and the tally until its summary renames it.
-It chooses the explicit root, otherwise the caller's tree root, otherwise the only root. Ambiguous or missing roots
-produce an error listing the available ids. It forks the root's tally tip through lineage, attributes the tally's branch
-line to the caller, and sends the first input as a message with replies enabled. It returns the branch id and message id.
-The branch's answer therefore wakes its caller as a normal `board.reply`.
-The tool records the caller in the branch's `board.started` document, so later answers reach it as notes or reports
-(see Waking upward).
-Before sending its first input, the tool rereads the `coordinator` definition (built-in, user, then trusted project override), applies its instructions and the model and thinking level it pins (thinking clamped to what the model supports), and marks `ultimate.metadata.label = 'coordinator'`. A pin whose provider has no login here is skipped; without a usable pin the branch starts on the default model (`defaultModel` in `lib/agents.ts`: Pi's default when it has a login, else the first model that has one), never on the root's stored model. Its tools stay inherited either way. Coordinators report results, decisions and landings to @ultimate in their final answers, which route as reports.
-The tool gives lineage its task and call ids for a task-scoped receipt, recorded atomically with the fork, so replay cannot
-create another branch even before the branch-id memo is saved. Pi retires that receipt when the originating task completes.
-It deduplicates message admission with the same task-scoped `board.sent-calls` receipt as `message`, indexed by call id
-so nested codemode calls stay distinct.
-
-Ultimate answers the user's typed input directly in its conversation. A branch's decisions go to @ultimate first,
-which weighs in; the branch then asks the user with a reply-expected message with `questions` in its own
-conversation (see [Questions](../questions/README.md)). @ultimate asks itself only for its own work or one combined
-card across branches; reports that need no answer use `reply: false`.
+`branch { prompt, title?, root?, family?, isolated?, images? }` (deferred; offered to definitions that name it) starts
+a lineage branch from the explicit root, else the caller's tree root, else the only root, isolated unless
+`isolated: false`, and sends the prompt as its first message (one-way; the branch answers with its report); it returns the branch and message ids. The
+branch runs the `coordinator` definition on the root's agent and the host defaults (or `family`'s model), and its
+starter is recorded in `board.started`. Model-facing text names standing senders `#12 (@ultimate)` and user replies `user`.
 
 ## Other projects' Ultimates
 
-One @ultimate can message another project's @ultimate, on this machine or over the tailnet, so it can drive that
-instance end to end. Nothing else crosses: the sender cannot address any other conversation there, and the message is
-never the user's.
+One @ultimate can message another project's @ultimate, on this machine or over the tailnet; nothing else crosses, and
+the message is never the user's.
 
-- **Sender:** codemode `ultimate.tell({ project, text, reply? })` (@ultimate only) logs a message `to: 'remote'` with
-  `remote: { project, machine, key }`, a fresh random key, then posts the target's `messages.remote` action, located as
-  codemode's `{ project }` reads are (`lib/remote.ts`: loopback, the address set in the `remotes` user setting, else
-  the tailnet address from the cloud register when backups are on; the
-  target's own `Origin`, admitted by `tailscale.allow` on the tailnet). A failed post marks the message failed and the
-  call throws a sentence naming the project and machine. Telling an Ultimate whose reply-expected message to you is
-  still open is refused: answer it instead.
-- **Target:** `messages.remote { key, text, reply, from: { project, machine } }` logs a message `from: 'remote'` to its
-  own primary agent, the only recipient it can reach, and delivers it like any other: as a steer, with
-  receipts. The model reads `Message from @ultimate@<project> on <machine> (another project's Ultimate, not the
-  user)`. The `board.remote` document maps each key to its message in the same commit, so a repeated post (a retry,
-  a replay) returns the first id and delivers nothing new.
-- **One hop back:** with `reply`, the delivery's answer phase posts it to the sender's `messages.remoteReply { key, text,
-  failed, stopped? }` instead of a local conversation. The sender records it as a reply `from: 'remote'` with `re` and
-  `reply: false`, delivered by the usual reply phase, so its answer goes nowhere. The sender keeps each reply-enabled
-  tell in `board.remote` until its answer arrives (the log drops old messages), so a late answer still lands;
-  `remoteReply` refuses any other key, including a one-way tell's, and a second answer returns the first one's id.
-  Two Ultimates therefore exchange at most a message and its answer per `tell`; continuing is a new `tell`.
-- **Not durable on the sender:** `tell` runs inside codemode, which is not replayed. A crash between logging and
-  posting leaves the message `sent`, never posted; telling again uses a new key.
+- **Sender:** codemode `tools.tell({ project, text, machine? })` (@ultimate only) returns `{ message, delivered }`,
+  this log's id and the target's. It logs the message and creates the `messages.tell` task in one commit; the task
+  posts the target's `messages.remote` action, located as codemode's `{ project }` reads are (`lib/remote.ts`), and
+  settles the message `delivered` or `failed`. A crash before it settles posts again with the same key. `reply: true`
+  is refused: a tell is one-way.
+- **Target:** `remote { key, text, reply: false, from }` delivers to its own primary agent only, as `Message from
+  @ultimate@<project> on <machine> (another project's Ultimate, not the user)`, naming the `tools.tell` call that
+  answers it; a repeated key delivers once. `reply: true`, sent by an Ultimate from before tells were one-way, is
+  refused with an error asking to update it, so its `tell` fails at once instead of waiting.
+- **Back:** nothing goes back by itself. The other side answers, if it does, with a `tell` of its own, so two
+  Ultimates never loop.
 
-`remote` and `remoteReply` are user-only actions: only another instance's HTTP call reaches them, never an agent's
-`ultimate.action`. In compact mode a remote sender is named `@ultimate@<project> on <machine>` with a globe mark and a
-violet accent no conversation uses.
+`remote` is a user-only action, reached only by another instance's HTTP call. A remote sender shows as
+`@ultimate@<project> on <machine>` with a globe mark.
 
-## Document and typed inputs
+## Document, entries and events
 
-`Messages` (kind `board`, version 1) is exported on `ROOT_CONVERSATION_ID`:
+`Messages` (kind `board`) on the root: `{ messages: Message[]; next: number }`, the newest 300 (transcripts keep
+delivered inputs). `Message` is in `api.ts`: `from` and `to` are a conversation id, `'user'` or `'remote'`; `state` is
+`sent`, `delivered`, `answered`, `dismissed`, `failed` or `stopped`; `closed` says why a question closed without the user.
 
-```ts
-{ messages: Message[]; next: number }
-```
+- `board.message`: `{ id, from, text, reply, delivery: 'steer' | 'followUp' | 'note', images?, remote? }`.
+- `board.reply`: `{ id, re, from, text, failed, stopped?, images?, remote? }`, a reply in older histories; nothing
+  writes it now, and transcripts still render it.
+- Each post emits `board.sent` `{ message, from, to, reply, steer }` (`MessageSent`), never the text.
 
-`next` starts at 1. The log keeps the newest 300 items; transcripts retain delivered inputs.
-Version 1 remains loadable: Pi documents do not validate object fields, so existing logs' unused `readUpTo` field needs no migration.
+## Actions and service
 
-```ts
-type Message = {
-  id: number
-  from: number | 'user' | 'remote'
-  to: number | 'user' | 'remote'
-  text: string
-  at: number // Unix milliseconds
-  reply: boolean
-  re?: number
-  state: 'sent' | 'delivered' | 'answered' | 'dismissed' | 'failed' | 'stopped'
-  entry?: EntryId
-  answer?: EntryId
-  error?: string
-  via?: { conversation: number; entry?: number } // an answer @ultimate settled for the user, and their input it read
-  remote?: { project: string; machine: string; key: string; id?: number } // the other Ultimate
-  report?: true // a branch's routed final answer after it stopped with nothing under way
-  questions?: Question[] // what a reply-expected message to the user asks (see Questions)
-}
-```
+- `addresses` → `{ agents, conversations }`: residents with an id once created, and up to 50 recent top-level
+  conversations.
+- `settle { messageId, text, dismiss? }`: from @ultimate's conversation, answers the user's open question for them from
+  what they said there (the card reads "@ultimate answered for you"), or with `dismiss` closes it, with `text` as the
+  reason.
+- `caller { conversation, call }` → `{ entry? }`: the entry of a nested call's codemode script.
 
-`board.message` data: `{ id, from, text, reply, delivery: 'steer' | 'followUp' | 'note', images?, remote? }`, where `images` counts the forwarded images in its model content; the card shows them as thumbnails.
-`board.reply` data: `{ id, re, from, text, failed, stopped?, images? }` (`stopped` also sets `failed`: neither is an answer); a reply that a `message` became carries its images like a message does. A reply has its own id and `re` points to the original message.
-The reply's `answer` links to the recipient's assistant entry; the original also stores its input `entry`.
+Browser points (`points.web.ts`): `messages.answers` and `messages.extras` (additions under a message card),
+`messages.external-speaker` (names the speaker of an entry from an external harness) and `messages.wait-timers`.
 
-## Actions
-
-- `addresses({}) → { agents, conversations }`: resident names/descriptions with an id if already created, and up to
-  50 recent top-level conversation summaries (including title and label).
-- `settle({ messageId, text, dismiss? }) → { id }`: @ultimate's conversation, or its side chat, settles the user's
-  open question for them from what they said in its chat. `text` is their answer (their words or the picks read from
-  them), sent to the asker as the user's reply, naming it settled by @ultimate; with `dismiss`, `text` is why it no
-  longer matters and the asker gets a note. The reply records `via`: the calling conversation and the user's input that
-  started its current run. It emits no `user.input` event, and @ultimate's `board.answered` note says it settled it.
-  Refused for any other caller and for a message that is no longer open. The model decides that the chat answered the
-  card; no code reads the user's words.
-
-Users type in @ultimate's conversation or answer a question card; there is no user posting action.
-Agents use the `message` tool. The prompt section is stable and lists resident names and descriptions.
-
-## Service
-
-`host.want(MessagesApi)` exposes `send`, a one-way message from a conversation, and `answer`, the user's reply to an open message (the questions answer card). Landings and submissions
-append no log items. `MessagesApi`, `Message` and the `Messages` document live in `api.ts`.
+There is no user posting action: users type in a conversation or answer a card. `MessagesApi` (`api.ts`) exposes
+`send`, `answer`, `tell` and the rest other extensions use; this extension provides the `workspaces.branches` point.
 
 ## Files
 
-Server side, imported in one direction (`log`, `images`, `addresses`, `questions` → `delivery` →
-`send` → `route` → `branch`; `remote` → `delivery`), each sharing only the `Messages` log and explicit helpers:
-
-- `server.ts`: wiring: the extension definition, the `message` tool, the prompt section, hooks, actions and the
-  `MessagesApi` service and the `workspaces.branches` extension point.
-- `send.ts`: `send()`, its validation, receipts (`Sent`, `Requests`) and the conversion of a message to a sender you
-  owe an answer into that answer.
-- `delivery.ts`: the `board.delivery` task, its `deliver` and `reply` phases.
-- `route.ts`: the `board.route` task, which returns a branch's final answers to its starter as notes or reports.
-- `remote.ts`: `tell`, the `remote` and `remoteReply` actions and `RemoteDoc`.
-- `branch.ts`: the `branch` tool.
-- `addresses.ts`: resolving `to`, sender names, a subagent's parent and the lander.
-- `images.ts`: resolving and attaching forwarded images.
-- `questions.ts`: checking `questions`, open questions and the `board.open` note.
-- `log.ts`: appending to the bounded log.
-
-`api.ts` and `refs.ts` are the contract; `caller.ts` is shared with the browser; the `.tsx` files are the UI.
+Server side, imported one way (`log`, `images`, `addresses`, `questions` → `delivery` → `send` → `route` → `branch`;
+`remote` → `delivery`): `send.ts` (validation and questions to the user), `delivery.ts` (the `board.delivery` task), `route.ts`
+(notes and reports), `remote.ts`,
+`branch.ts`, `answer.ts`. `api.ts` and `refs.ts` are the contract; `.solid.tsx` files are the UI.
 
 ## UI
 
-There is no Messages surface: the extension is plumbing, and everything it carries renders in transcripts. You talk to
-@ultimate in its own conversation (the sidebar's top row, and on phones the title bar's `@ultimate` button, both in
-[sidebar](../sidebar/README.md), open it). Every sender has a stable accent (`accent.tsx`: you the
-brand colour, others a small palette by id) shown as a stripe, a faint fill and the sender name. Typed
-messages and replies render as compact transcript cards with Source / Return navigation, in the sender's accent.
-Incoming messages show whether they expect a reply or are one-way, plus their delivery mode (steered, follow-up or note) when recorded. Final answers name their reply
-destination, or say “not sent” for a one-way message. Answers that cover several messages list each
-destination; unrelated answers show no messaging label.
-
-@ultimate's own conversation uses compact mode (the `compact` contribution): each run of tool calls and thinking folds into
-one “worked · N steps” row, while messages, branch starts, workspace outcomes, onboarding setup cards and answers stay. Its messages to you
-are bubbles on the left in its accent, their footer saying awaiting your reply, answered or one-way; an answer card
-mounts beneath the text (`Bubble` children). Each log message records the tool call that sent it (`call`: the
-`message` call's id, or `<script>/<n>` for a nested codemode call), so a message @ultimate sent from a `codemode`
-script is a bubble too, bound to that exact message, beneath a quiet “sent with codemode” line that opens the script.
-The script shows as soon as the log holds a message it sent, while it runs or after it was interrupted; messages from
-before the log recorded calls, or that the bounded log dropped, leave it folded. Once the bounded log has dropped a
-direct message, its bubble shows no state. An answer that went back to the branches that asked folds to “replied to
-#id”.
+Everything renders in transcripts; every sender has a stable accent (`accent.web.ts`). Messages and replies are compact
+cards with Source / Return navigation; a `message` or `ask` call is an outgoing card with its live state, a `branch`
+call a branch-start card, and final answers name where they went. In @ultimate's conversation tool calls and thinking
+fold into "worked · N steps" rows while messages, outcomes and answers stay; its messages to you are bubbles with the
+answer card beneath.

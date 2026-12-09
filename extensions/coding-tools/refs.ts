@@ -1,6 +1,17 @@
-/** Coding tools in the browser: the event each commit made through the bash tool records. Browser-safe. */
+/** Coding tools in the browser: bash groups, pending work, cancellation and commit events. Browser-safe. */
+import type { ConversationId } from '@earendil-works/pi-durable'
+import { defineEntry } from '@earendil-works/pi-durable'
 import { defineEvent } from '../../shared/events.ts'
 import { actionRef, docRef } from '../../shared/extension-api.ts'
+
+/** On the root: bash groups still running, by the conversation that started them. */
+export const BackgroundGroupsDoc = docRef<{ started: Record<string, string[]> }>(
+  'coding-tools.background',
+)
+/** On the root: test and Antigravity task keys that still owe each conversation an input. */
+export const PendingWorkDoc = docRef<{ pending: Record<string, Record<string, 'test' | 'agy'>> }>(
+  'coding-tools.pending',
+)
 
 /** Per conversation: the bash calls the user cancelled and are still running, by call id → when (ms). */
 export const CancelledDoc = docRef<{ calls: Record<string, number> }>('coding-tools.cancelled')
@@ -11,13 +22,36 @@ export const CancelledDoc = docRef<{ calls: Record<string, number> }>('coding-to
 export const CancelAction = actionRef<{ callId: string }, null>('coding-tools', 'cancel')
 
 /**
+ * Conversation `conversation` started background group `name` (its pid file and log are `<home>/background/<conversation>/<name>.{pid,log}`).
+ * Committed with the group's entry in `BackgroundGroups` (`api.ts`), after the start checked that the conversation is
+ * not concluded, so a conclusion committed later stops it.
+ */
+export const BackgroundStarted = defineEvent<{ conversation: ConversationId; name: string }>(
+  'coding-tools.background-started',
+)
+
+/**
+ * A background group this conversation started ended: its `command`, `pgid`, the shell's `exitCode` (or the `signal`
+ * that ended it; `restart` when Ultimate stopped it on a restart) and the last lines of its `log`. Written once per
+ * group, with the model text, so the agent reads it with its next input and does not poll the log.
+ */
+export const BackgroundEndedEntry = defineEntry<{
+  command: string
+  pgid: number
+  exitCode: number | null
+  signal: string | null
+  log: string
+  tail: string
+}>('coding-tools.background-ended')
+
+/**
  * Conversation `conversation` made commit `sha` (full) through the bash tool, in repository `repo` (its main
  * checkout, or the bare repository); `worktree` is the linked checkout it was made in, `branch` the checked-out branch
  * (absent when detached). `rewrittenFrom` is the commit an amend or rebase replaced. Recorded after the bash call, in a
  * commit of its own, so it outlives the commit and its worktree.
  */
 export const Committed = defineEvent<{
-  conversation: number
+  conversation: ConversationId
   sha: string
   parents: string[]
   repo: string

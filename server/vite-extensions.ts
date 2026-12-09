@@ -2,16 +2,15 @@ import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import type { Plugin } from 'vite-plus'
-import { discoverExtensions } from './discovery.ts'
-import { discoveryRoots } from './project.ts'
-import { useProjectSetup } from './project-setup.ts'
+import { discoverExtensions, reactFacetRemoved, webFacet } from '../lib/discovery.ts'
+import { webModule } from '../lib/web-alias.ts'
+import { discoveryRoots } from '../lib/project-paths.ts'
+import { useProjectSetup } from '../lib/project-setup.ts'
+import { extensionTests } from '../shared/extension-api.ts'
+import { ignoring, isMissing } from '../lib/errors.shared.ts'
 
 const virtual = 'virtual:ultimate/web-facets'
 const resolved = '\0' + virtual
-/**
- * The `virtual:ultimate/web-facets` loader map and the extension sources of Tailwind's stylesheet. `broken` names facets
- * whose loader fails with the given message instead of importing them, so one broken facet leaves the bundle buildable.
- */
 export function extensionModules(
   ultimateRoot: string,
   projectRoot: string,
@@ -22,6 +21,7 @@ export function extensionModules(
     join(root.path, 'extensions'),
   )
   let sourcesFile = ''
+  const invalidateTailwindByMtime = (sources: string) => writeFile(sourcesFile, sources)
   return {
     name: 'ultimate:extension-modules',
     configResolved(config) {
@@ -56,7 +56,7 @@ export function extensionModules(
       )
         return undefined
       if (id.startsWith('@/'))
-        return this.resolve(join(ultimateRoot, 'web/src', id.slice(2)), importer, {
+        return this.resolve(webModule(ultimateRoot, id), importer, {
           ...options,
           skipSelf: true,
         })
@@ -69,28 +69,30 @@ export function extensionModules(
     },
     async load(id) {
       if (id.split('?')[0] === join(ultimateRoot, 'web/src/index.css')) {
-        // Tailwind skips a git-ignored symlinked extension inside a root, so its target is a source of its own.
-        const linked = (await discoverExtensions(ultimateRoot, projectRoot, userHome))
+        const linkedTargetsSkippedByTailwind = (
+          await discoverExtensions(ultimateRoot, projectRoot, userHome)
+        )
           .filter(
             (entry) => entry.source !== 'builtin' && !entry.error && entry.target !== entry.path,
           )
           .map((entry) => entry.target)
-        const sources = [
-          ...roots.filter(
-            (root, index) =>
-              existsSync(root) && (index !== 2 || useProjectSetup(projectRoot, userHome)),
+        const existingTrustedRoots = roots.filter(
+          (root, index) =>
+            existsSync(root) && (index !== 2 || useProjectSetup(projectRoot, userHome)),
+        )
+        const sourcesExcludingExtensionTests = [
+          ...[...existingTrustedRoots, ...linkedTargetsSkippedByTailwind].map(
+            (root) => `@source ${JSON.stringify(root)};\n`,
           ),
-          ...linked,
-        ]
-          .map((root) => `@source ${JSON.stringify(root)};\n`)
-          .join('')
-        // Tailwind keeps its compiler, and so its sources, until an imported file's mtime changes: the sources live in
-        // their own file, rewritten when a root appears, a link is added or the project's trust changes. A scanner
-        // never picks up a source folder that was missing when it started, so only existing roots are listed.
-        const current = await readFile(sourcesFile, 'utf8').catch(() => undefined) // Missing until the first write.
-        if (current !== sources) {
+          ...[
+            ...existingTrustedRoots.map((root) => join(root, '*', extensionTests)),
+            ...linkedTargetsSkippedByTailwind.map((target) => join(target, extensionTests)),
+          ].map((tests) => `@source not ${JSON.stringify(tests)};\n`),
+        ].join('')
+        const current = await readFile(sourcesFile, 'utf8').catch(ignoring(isMissing))
+        if (current !== sourcesExcludingExtensionTests) {
           await mkdir(dirname(sourcesFile), { recursive: true })
-          await writeFile(sourcesFile, sources)
+          await invalidateTailwindByMtime(sourcesExcludingExtensionTests)
         }
         return (
           (await readFile(join(ultimateRoot, 'web/src/index.css'), 'utf8')) +
@@ -98,17 +100,17 @@ export function extensionModules(
         )
       }
       if (id !== resolved) return undefined
-      const facets = (await discoverExtensions(ultimateRoot, projectRoot, userHome)).filter(
-        (entry) => entry.enabled && entry.files.includes('web.tsx'),
-      )
-      const entries = facets.map(
-        (entry) =>
-          `${JSON.stringify(join(entry.path, 'web.tsx'))}: ${
-            entry.name in broken
-              ? `() => Promise.reject(new Error(${JSON.stringify(broken[entry.name])}))`
-              : // By target, as the server facet loads: Vite keeps a URL bound to the file it first resolved to.
-                `() => import(${JSON.stringify(join(entry.target, 'web.tsx'))})`
-          }`,
+      const entries = (await discoverExtensions(ultimateRoot, projectRoot, userHome)).flatMap(
+        (entry) => {
+          const facet = webFacet(entry.files)
+          if (!entry.enabled || !facet) return []
+          const error = facet === 'web.tsx' ? reactFacetRemoved : broken[entry.name]
+          const load =
+            error === undefined
+              ? `() => import(${JSON.stringify(join(entry.target, facet))})`
+              : `() => Promise.reject(new Error(${JSON.stringify(error)}))`
+          return [`${JSON.stringify(join(entry.path, facet))}: ${load}`]
+        },
       )
       return `export const loaders = {${entries.join(',')}};`
     },

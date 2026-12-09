@@ -1,6 +1,8 @@
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http'
 import { BlockList, isIP } from 'node:net'
-import type { Device } from '../shared/events.ts'
+import type { Device, UiSource } from '../shared/events.ts'
+import { SOURCE_HEADER, ZONE_HEADER } from '../shared/protocol.ts'
+import { meansNone } from '../lib/errors.shared.ts'
 
 export interface AccessRule {
   origin: string
@@ -38,53 +40,66 @@ export async function admit(
 ) {
   const { host, origin } = request.headers
   const site = request.headers['sec-fetch-site']
-  const frame = request.headers['sec-fetch-dest'] === 'iframe'
-  // A hostile page can point an iframe at the loopback origin, and the browser sends no Origin for it, so fetch
-  // metadata is the only thing that marks it. A frame is another site's page until `same-site` says otherwise:
-  // that is the preview framing another instance on its own port. Browsers without fetch metadata send nothing.
-  if (frame && site === 'cross-site') return false
+  const destination = request.headers['sec-fetch-dest']
+  if (destination === 'iframe' && site === 'cross-site') return false
   const direct = site === undefined || site === 'same-origin' || site === 'none'
-  // Only a root document navigation relaxes fetch metadata for a cross-site request; every subresource and every
-  // state-changing request stays same-origin.
-  const navigation =
+  const anotherSitesNoCorsRequest =
+    !origin &&
+    (site === 'cross-site' || site === 'same-site') &&
+    request.headers['sec-fetch-mode'] !== 'navigate'
+  const viewOnlyRootNavigation =
     (site === 'cross-site' || site === 'same-site') &&
     request.method === 'GET' &&
     (request.url === '/' || request.url?.startsWith('/?') === true) &&
     request.headers['sec-fetch-mode'] === 'navigate' &&
-    request.headers['sec-fetch-dest'] === 'document' &&
+    (destination === 'document' || (site === 'same-site' && destination === 'iframe')) &&
     request.headers.upgrade === undefined
   if (
     !proxied(request.headers) &&
     loopbackAuthority(host, port) &&
     (!origin || loopbackOrigin(origin, port)) &&
-    // Same-site frames are the preview; a root navigation is a link the user followed. Neither is a cross-site
-    // request the page made on its own, which `navigation` still restricts to the root document.
-    (direct || (frame && site === 'same-site') || navigation)
+    !anotherSitesNoCorsRequest &&
+    (direct || (site === 'same-site' && destination === 'iframe') || viewOnlyRootNavigation)
   )
     return true
-  // Root navigation relaxes only fetch metadata, not origin or identity verification.
-  // Any site can now open the UI with any query, so query parameters must only select views, never act.
-  if (site !== undefined && site !== 'same-origin' && site !== 'none' && !navigation) return false
+  if (site !== undefined && site !== 'same-origin' && site !== 'none' && !viewOnlyRootNavigation)
+    return false
   for (const rule of rules) {
     if (host !== new URL(rule.origin).host || (origin && origin !== rule.origin)) continue
     try {
       if ((await rule.verify(request))?.login && rules.has(rule)) return true
-    } catch {
-      // A failed identity provider cannot admit a request.
+    } catch (error) {
+      meansNone(error)
     }
   }
   return false
 }
 
-/** Tailscale's address ranges: the CGNAT block it assigns IPv4 addresses from and its IPv6 ULA prefix. */
-const tailnet = new BlockList()
-tailnet.addSubnet('100.64.0.0', 10, 'ipv4')
-tailnet.addSubnet('fd7a:115c:a1e0::', 48, 'ipv6')
+const tailscaleCgnatAndUlaRanges = new BlockList()
+tailscaleCgnatAndUlaRanges.addSubnet('100.64.0.0', 10, 'ipv4')
+tailscaleCgnatAndUlaRanges.addSubnet('fd7a:115c:a1e0::', 48, 'ipv6')
 
-/**
- * The short label of the browser behind a request, `phone safari` or `desktop chrome`, and the Tailscale login and
- * tailnet address of the client when Tailscale Serve proxied it. Nothing else of the request.
- */
+export function sourceOf(headers: IncomingHttpHeaders): UiSource {
+  return {
+    source:
+      headers[SOURCE_HEADER] === 'agent'
+        ? 'agent'
+        : headers[SOURCE_HEADER] === 'app'
+          ? 'app'
+          : 'person',
+  }
+}
+
+function zoneOf(header: string | string[] | undefined) {
+  if (typeof header !== 'string' || header.length > 64 || !/^[\w+-]+(\/[\w+-]+)*$/.test(header))
+    return undefined
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: header }).resolvedOptions().timeZone
+  } catch (error) {
+    return meansNone(error)
+  }
+}
+
 export function deviceOf(headers: IncomingHttpHeaders): Device {
   const agent = headers['user-agent'] ?? ''
   const kind = /Mobi|iPhone|Android/.test(agent) ? 'phone' : 'desktop'
@@ -97,24 +112,39 @@ export function deviceOf(headers: IncomingHttpHeaders): Device {
         : /Safari/.test(agent)
           ? 'safari'
           : 'other'
+  const os = /Android/.test(agent)
+    ? ' on android'
+    : /iPhone|iPad|iPod/.test(agent)
+      ? ' on ios'
+      : /Mac OS X/.test(agent)
+        ? ' on macos'
+        : /Windows/.test(agent)
+          ? ' on windows'
+          : /CrOS/.test(agent)
+            ? ' on chromeos'
+            : /Linux/.test(agent)
+              ? ' on linux'
+              : ''
+  const zone = zoneOf(headers[ZONE_HEADER])
+  const device = { device: `${kind} ${browser}${os}`, ...(zone ? { zone } : {}) }
   const login = headers['tailscale-user-login']
-  if (!proxied(headers) || typeof login !== 'string' || !login)
-    return { device: `${kind} ${browser}` }
-  const address = tailnetAddress(headers['x-forwarded-for'])
-  return { device: `${kind} ${browser}`, login, ...(address ? { address } : {}) }
+  if (!proxied(headers) || typeof login !== 'string' || !login) return device
+  const address = lastProxyVouchedTailnetAddress(headers['x-forwarded-for'])
+  return { ...device, login, ...(address ? { address } : {}) }
 }
 
-/**
- * The client's tailnet address from `X-Forwarded-For`, read only next to Serve's login header. Serve is the single hop
- * in front of the server and sets the header to the peer address it saw, dropping what the client sent; should a
- * proxy ever append instead, the rightmost entry is still the one the last hop vouches for and anything left of it is
- * the client's claim, so only the rightmost entry counts, and only inside Tailscale's ranges.
- */
-function tailnetAddress(header: string | string[] | undefined) {
+export function writerDevice(headers: IncomingHttpHeaders): Device {
+  const { login, ...device } = deviceOf(headers)
+  return login && sourceOf(headers).source === 'person' ? { ...device, login } : device
+}
+
+function lastProxyVouchedTailnetAddress(header: string | string[] | undefined) {
   const address = [header ?? []].flat().join(',').split(',').at(-1)?.trim() ?? ''
   const family = isIP(address)
   if (!family) return undefined
-  return tailnet.check(address, family === 4 ? 'ipv4' : 'ipv6') ? address : undefined
+  return tailscaleCgnatAndUlaRanges.check(address, family === 4 ? 'ipv4' : 'ipv6')
+    ? address
+    : undefined
 }
 
 export function proxied(headers: IncomingHttpHeaders) {

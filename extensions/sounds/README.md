@@ -1,4 +1,4 @@
-# Sounds
+Plays a short, soft sound when @ultimate needs you, answers or lands work.
 
 Short, soft notification sounds when @ultimate talks to you: a question (needs input), a
 finished answer, or a failed run, and when work lands; an opt-in **narrator** that says what each one is about; and an
@@ -11,8 +11,8 @@ variants and demo, and a checkbox and a play button for each notification; the c
 
 Only the primary standing agent sounds, read from the root's documents:
 
-- **Needs input:** any reply-expected `message` to the user (`messages`), from @ultimate or a branch.
-- **Finished:** its one-way `message` to the user, or its answer to your typed input.
+- **Needs input:** any `ask` to the user (`messages`), from @ultimate or a branch.
+- **Finished:** its answer to your typed input.
 - **Failed:** its run ended in an error (`ultimate.conversation-overview`); a stop or a reset does not.
 - **Landed:** a submission landed on the project's target branch (the `workspaces.landed` event), from any branch.
 
@@ -23,7 +23,7 @@ agents.
 
 Each event sounds once. Whatever the documents show when a tab opens has been heard already, and of several open tabs
 the first that may play claims the event under a Web Lock in local storage. Browsers let a page play only after
-someone clicked or typed in it, so a tab that never had input leaves the event to another. `cues.ts` decides what
+someone clicked or typed in it, so a tab that never had input leaves the event to another. `cues.web.ts` decides what
 sounds.
 
 ## Narrator
@@ -41,12 +41,60 @@ Off by default. Turned on, each notification's sound leads into a short spoken l
 It gathers cues for 1.5 s and speaks one line per kind, questions first, one line at a time; what arrives meanwhile
 joins the next. A title is cut to its first eight words. Unlike the other sounds it speaks while the tab is hidden, but
 nothing that happened while the stream was down or before the tab opened. Tabs of one browser share a claim; tabs on
-several machines each speak.
+several machines each speak. A tab keeps the lines it claimed in its session until they are said, so a line cut off
+when the page reloads onto a new web bundle (a landing that changes the UI) is said after the switch; any other reload
+drops them.
 
-The `say` action (`server.ts`) speaks a line with OpenAI's `gpt-realtime-2.1-mini` over one realtime WebSocket
-response, with the `OPENAI_API_KEY` secret that voice input uses (or an API key Pi's `openai` provider holds), and keeps
-the last 50 lines in memory, so a repeat plays at once. The line's text, branch titles included, goes to OpenAI.
-Without a key the browser's own `speechSynthesis` says it. The voice plays through the same volume.
+By default, the narrator follows read-aloud's **Speech** setting: OpenAI or Gemini speech uses the same voice and
+model as read-aloud (OpenAI on its shared Realtime connection). The line's text, branch titles included, goes to
+that provider when its voice is used. If Speech uses the system voice, read-aloud is off, there is no key, or the
+server speech fails, the narrator queues the line in the same browser voice without interrupting. Browser voices depend
+on the browser and OS and are not necessarily offline. The narrator keeps its normal speed; the Speech speed
+setting does not change it. Server audio plays through the same volume. Lines have a 300-character limit and a
+20-second deadline; the last 50 successful lines are cached by source, command, server voice and text. Set
+`sounds.voice` to `off` to use browser speech only, without server audio or OpenAI or Gemini access, even for a previously
+cached line.
+
+### Local command
+
+To use a local speech program without an API key, set `sounds.voice` to `local` and `sounds.command` to an executable
+and its arguments. User settings (`~/.ultimate/settings.json`) and trusted project settings (`.ultimate/settings.json`)
+merge by `sounds` member, project winning:
+
+```json
+{
+  "sounds": {
+    "voice": "local",
+    "command": ["/absolute/path/my-tts"]
+  }
+}
+```
+
+The command receives the line as UTF-8 on stdin, followed by EOF. It must write **signed PCM16 little-endian,
+mono, at 24 kHz** to stdout, either headerless or in a RIFF/WAVE container (PCM format 1). WAV format and data chunks
+are checked; unsupported formats and truncated chunks are refused. Diagnostics belong on stderr. The command must
+exit successfully. Arguments are literal, with no `~`, variable or pipe expansion unless you explicitly run a shell.
+Use absolute paths for scripts and model files. Ultimate does not install a runtime or model, resample audio, or
+manage a daemon. Voice, rate and model selection belong to the command.
+
+A missing command, non-zero exit, invalid audio, oversized output (a 60-second PCM byte budget) or the deadline
+leaves speech to the browser, **never to OpenAI**. Command failures are logged with bounded stderr. Headerless PCM
+has no sample-rate metadata; its producer must honor the format. Cancellation kills the command, not a separate
+service or its descendants; wrappers are responsible for their own child processes and temporary files.
+
+**macOS:** built-in `say` can write a matching WAV with
+`say --file-format=WAVE --data-format=LEI16@24000 --channels=1 -o <file>`, using an installed system voice. It cannot
+stream to stdout, so a command can write a temporary WAV and send the file to stdout. This two-line example was
+verified through the narrator action; use it as the final argument of `sounds.command: ["sh", "-c", "…"]`:
+
+```sh
+dir=$(mktemp -d) || exit; trap 'rm -rf "$dir"' EXIT
+/usr/bin/say --file-format=WAVE --data-format=LEI16@24000 --channels=1 -o "$dir/speech.wav" && cat "$dir/speech.wav"
+```
+
+**Kokoro:** use your own kokoro-onnx or MLX runner that reads stdin and emits 24 kHz mono PCM16 or a matching WAV on
+stdout. It may be a client of an already-running service. Kokoro is not a Sounds dependency; model setup, output
+conversion and service lifecycle stay with that command, outside Ultimate.
 
 ## Sound of agents
 
@@ -86,5 +134,5 @@ landing. Real activity plays along.
 Everything is synthesized with Tone.js in `engine.ts`, loaded on first sound (Tone opens an AudioContext when it
 loads): a kalimba for the notifications and landings, in a short room so nothing lingers, a limiter, and the three
 bands. The notifications share one motif in G: Needs input rises a fourth (D–G), Finished falls home from the fifth
-(D–B–G), Landed is Finished with the octave under its last note and a faint sparkle above, Failed falls to B♭; each lasts at most about 0.6 s. Other extensions' `playNotes` play soft FM bells. A page plays only after a click or key press; with the sound of agents on after a reload, the popover says
-"Click anywhere to start audio" and the first click starts it. `ui.tsx` exports `playNotes` for other extensions.
+(D–B–G), Landed is Finished with the octave under its last note and a faint sparkle above, Failed falls to B♭; each lasts at most about 0.6 s. A page plays only after a click or key press; with the sound of agents on after a reload, the popover says
+"Click anywhere to start audio" and the first click starts it.

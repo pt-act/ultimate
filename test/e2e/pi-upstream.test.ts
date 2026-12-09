@@ -1,39 +1,47 @@
-import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { expect, it } from 'vitest'
+import { git } from '../../lib/git.ts'
+import { upstreamCheck } from '../../scripts/pi-upstream.ts'
+import { temp } from '../helpers.ts'
 
-const root = new URL('../../', import.meta.url)
-const reference = readFileSync(new URL('docs/pi-upstream.md', root), 'utf8')
-const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
-  .split('\0')
-  .filter(Boolean)
+const installed = '1.7.0'
+const marker = `// Pi upstream: @earendil-works/pi-durable@${installed}\n`
+const entry = '- `lib/copied.ts` — copied helper; drop when Pi exports it.'
+const docs = (...borrowed: string[]) =>
+  `## Borrowed from Pi\n\n${borrowed.join('\n')}\n\n## Reference\n`
 
-// Each entry names its file first ("- `path` — …"); backticks later in the prose are not paths.
-const borrowed = reference
-  .split('## Borrowed from Pi\n')[1]
-  .split('\n## ')[0]
-  .split('\n')
-  .flatMap((line) => line.match(/^- `([^`]+)`/)?.[1] ?? [])
-for (const file of new Set(borrowed)) {
-  it(`${file}: listed Pi coupling is tracked and marked`, () => {
-    expect(files, `${file}: remove stale docs/pi-upstream.md entry`).toContain(file)
-    expect(readFileSync(new URL(file, root), 'utf8')).toMatch(/Pi upstream: @earendil-works\//)
-  })
-}
-
-for (const file of files) {
-  const text = readFileSync(new URL(file, root), 'utf8')
-  for (const [, pkg, version] of text.matchAll(
-    /Pi upstream: (@earendil-works\/[\w-]+)@([\d.\w+-]+)/g,
-  )) {
-    it(`${file}: recheck ${pkg} on upgrade and list it in docs/pi-upstream.md`, () => {
-      const installed = JSON.parse(
-        readFileSync(new URL(`node_modules/${pkg}/package.json`, root), 'utf8'),
-      )
-      expect(version, `${file}: recheck Pi upstream before updating the marker`).toBe(
-        installed.version,
-      )
-      expect(borrowed, `${file}: document the coupling`).toContain(file)
-    })
+async function fixture(files: Record<string, string>) {
+  const repo = await temp('ultimate-pi-upstream-')
+  await git(repo, 'init', '-q')
+  for (const [path, text] of Object.entries({
+    '.gitignore': 'node_modules\n',
+    'node_modules/@earendil-works/pi-durable/package.json': `{"version":"${installed}"}\n`,
+    ...files,
+  })) {
+    await mkdir(dirname(join(repo, path)), { recursive: true })
+    await writeFile(join(repo, path), text)
   }
+  await git(repo, 'add', '-A')
+  return { repo, check: () => upstreamCheck(pathToFileURL(`${repo}/`)) }
 }
+
+it('passes when an unstaged deletion removed both the marker and its listing', async () => {
+  const { repo, check } = await fixture({ 'docs/pi-upstream.md': docs(), 'lib/copied.ts': marker })
+  await rm(join(repo, 'lib/copied.ts'))
+  expect(check()).toEqual({ listed: 0, problems: [] })
+})
+
+it('reports the stale listing of an unstaged deletion, and still scans the files that remain', async () => {
+  const { repo, check } = await fixture({
+    'docs/pi-upstream.md': docs(entry),
+    'lib/copied.ts': marker,
+    'lib/unlisted.ts': marker,
+  })
+  await rm(join(repo, 'lib/copied.ts'))
+  expect(check().problems).toEqual([
+    'lib/copied.ts: no such file; remove its stale docs/pi-upstream.md entry',
+    'lib/unlisted.ts: couples to @earendil-works/pi-durable; document it under "Borrowed from Pi" in docs/pi-upstream.md',
+  ])
+})

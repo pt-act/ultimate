@@ -1,8 +1,5 @@
-/**
- * Hands-off goals: the user puts @ultimate on a goal and goes away. While it is open, @ultimate decides what it would
- * otherwise ask them, records each decision with its reason, and ends the goal with a report. Only the user starts or
- * ends a goal early; @ultimate hears it on every run through a per-input note.
- */
+import { parseConversationId, parseEntryId } from '../../lib/ids.shared.ts'
+import type { ConversationId, EntryId, Tx } from '@earendil-works/pi-durable'
 import { arr, int, lit, obj, opt, str, union } from '@earendil-works/pi-schema'
 import { strEnum } from '../../lib/schema.ts'
 import {
@@ -11,42 +8,49 @@ import {
   defineTool,
   GenerationTask,
   hook,
+  InboxDoc,
   ROOT_CONVERSATION_ID,
 } from '@earendil-works/pi-durable'
-import type { ConversationId, EntryId, Tx } from '@earendil-works/pi-durable'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
-import { actingAs } from '../../lib/acting-as.ts'
 import { implementAction } from '../../lib/actions.ts'
-import { imagesOf, latestImagesEntry } from '../../lib/entries.ts'
+import { imagesOf, latestImagesEntry } from '../../lib/entries.shared.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { AutomationsApi } from '../automations/api.ts'
+import { ConversationsApi } from '../conversations/api.ts'
+import { Rewound } from '../lineage/api.ts'
 import { Standing } from '../subagents/api.ts'
-import { deliver, deliverTask } from './delivery.ts'
-import { reminderTask } from './reminder.ts'
+import { enqueueReminderSync as enqueue, reminderTask } from './reminder.ts'
 import { EndAction, GoalDoc, ImagesAction, StartAction } from './refs.ts'
 import type { Criterion, Decision, Ending, Goal } from './refs.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
-/** Failed tries after which a criterion is blocked; work goes on with the others. */
 export const TRIES = 3
 const TEXT_CHARS = 2000
 
 export const Goals = defineDoc<{ next: number; goals: Goal[] }>({
   kind: GoalDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
   fork: 'initial',
   initial: () => ({ next: 1, goals: [] }),
 })
-export const docs = [Goals]
+export const Noted = defineDoc<{ note?: string; head?: number }>({
+  kind: 'goal.noted',
+  checkpointWhen: checkpointEvery(100),
+  version: 1,
+  scope: 'conversation',
+  history: 'latest',
+  fork: 'initial',
+  initial: () => ({}),
+})
+export const docs = [Goals, Noted]
 
-/** A plain copy: the document's overlay is a proxy that structuredClone refuses, and unusable after the commit. */
-const copy = (goal: Goal) => JSON.parse(JSON.stringify(goal)) as Goal
+const detachGoal = (goal: Goal) => JSON.parse(JSON.stringify(goal)) as Goal
 
 const ultimateOf = async (tx: Tx) => (await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate
 
-/** The open goal, if any. */
 export async function openGoal(tx: Tx) {
   return (await tx.doc(Goals, ROOT_CONVERSATION_ID)).goals.find((goal) => !goal.ended)
 }
@@ -58,11 +62,12 @@ const text = (value: unknown, name: string) => {
   return value.trim()
 }
 
-/** Start a goal for the user's words `words`; refuses while another is open. */
-export async function start(tx: Tx, words: unknown, now: number) {
+export async function start(tx: Tx, words: unknown, now: number, proposal?: unknown) {
   const goals = await tx.doc(Goals, ROOT_CONVERSATION_ID)
   const open = goals.goals.find((goal) => !goal.ended)
   if (open) throw new Error(`Goal ${open.id} is still open; end it first`)
+  const earlier = goals.goals.find((goal) => proposal !== undefined && goal.proposal === proposal)
+  if (earlier) throw new Error(`This proposal already started goal ${earlier.id}`)
   const goalText = text(words, 'The goal')
   const goal: Goal = {
     id: goals.next++,
@@ -70,17 +75,17 @@ export async function start(tx: Tx, words: unknown, now: number) {
     startedAt: now,
     criteria: [],
     decisions: [],
+    ...(typeof proposal === 'string' ? { proposal } : {}),
   }
   goals.goals.push(goal)
   return goal
 }
 
-/** End the open goal; refuses when none is open. */
 export async function end(tx: Tx, ending: Ending) {
   const goal = await openGoal(tx)
   if (!goal) throw new Error('No goal is open')
   goal.ended = ending
-  return copy(goal)
+  return detachGoal(goal)
 }
 
 const status = (criterion: Criterion) =>
@@ -88,10 +93,6 @@ const status = (criterion: Criterion) =>
     ? `open, ${criterion.tries}/${TRIES} failed tries`
     : criterion.status
 
-/**
- * @ultimate's per-run note while a goal is open: the goal, its criteria, and how it works; on a fire of its reminder,
- * what to check.
- */
 export function noteText(goal: Goal, reminded = false) {
   const criteria = goal.criteria.length
     ? goal.criteria.map((item, index) => `${index + 1}. [${status(item)}] ${item.text}`).join('\n')
@@ -99,7 +100,7 @@ export function noteText(goal: Goal, reminded = false) {
   return [
     `Hands-off goal ${goal.id}, granted by the user, who is away: ${goal.text}`,
     `Done means:\n${criteria}`,
-    `Work toward it without the user: decide what you would ask them yourself (a go, a decision, a UI preview approval against the criteria), record each with goal {action: 'decide'} and its reason, and keep going. ${goal.decisions.length} decided so far. Mark criteria met or failed as you check them; a criterion is blocked after ${TRIES} failed tries, so learn from each failure before the next try. Finish with goal {action: 'finish'} when every criterion is met or every open one is blocked. Only when you are truly blocked on the user, goal {action: 'pause', reason} stops the reminder that wakes you.`,
+    `Work toward it without the user: decide what you would ask them yourself (a go, a decision, a UI preview approval against the criteria) as they would, from their words and memory; record each with goal {action: 'decide'} and its reason, answer the branch "decided", and keep going. What their own UI keeps (secrets, logins) and force pushes stay theirs: put those on their to-do list and work on what you can. The goal reminder replaces a night watch, and its report card the morning message. Mark criteria met or failed as you check them; a criterion is blocked after ${TRIES} failed tries, so learn from each failure before the next try. Finish with goal {action: 'finish'} when every criterion is met or every open one is blocked. Only when you are truly blocked on the user, goal {action: 'pause', reason} stops the reminder that wakes you.`,
     ...(goal.waiting
       ? [
           `Waiting on the user since ${new Date(goal.waiting.at).toISOString()}: ${goal.waiting.reason}. The reminder is paused. Once they answer and you can go on, goal {action: 'resume'} turns it back on.`,
@@ -113,32 +114,35 @@ export function noteText(goal: Goal, reminded = false) {
   ].join('\n\n')
 }
 
-/** The newest entry with images in this turn of conversation `id`, or entry `ref` when it has some. */
-async function imagesEntry(tx: Tx, id: ConversationId, ref: 'latest' | number) {
+async function imagesEntry(tx: Tx, id: ConversationId, ref: 'latest' | EntryId) {
   if (ref !== 'latest') {
-    const entry = await tx.entry(ref as EntryId)
+    const entry = await tx.entry(ref)
     if (entry?.conversationId !== id || !imagesOf(entry).length)
       throw new Error(`images: entry ${ref} in your conversation has no images`)
     return ref
   }
-  return (await latestImagesEntry(tx, id)).id as number
+  return (await latestImagesEntry(tx, id)).id
 }
 
 type ToolArgs = {
-  action: 'criteria' | 'decide' | 'met' | 'failed' | 'finish' | 'pause' | 'resume'
+  action: 'propose' | 'criteria' | 'decide' | 'met' | 'failed' | 'finish' | 'pause' | 'resume'
+  text?: string
   criteria?: string[]
   n?: number
   question?: string
   picked?: string
   reason?: string
-  conversation?: number
-  images?: 'latest' | number
+  conversation?: ConversationId
+  images?: 'latest' | EntryId
   outcome?: 'met' | 'blocked'
   summary?: string
 }
 
-/** One `goal` tool call by @ultimate (`ultimate`) in `tx`; returns its answer, and the goal when it finished. */
 export async function act(tx: Tx, ultimate: ConversationId, args: ToolArgs, now: number) {
+  if (args.action === 'propose') {
+    text(args.text, 'text')
+    return { answer: 'Proposed. The goal starts only when the user presses Start on its card.' }
+  }
   const goal = await openGoal(tx)
   if (!goal) throw new Error('No hands-off goal is open; ask the user as usual.')
   const criterion = () => {
@@ -149,11 +153,10 @@ export async function act(tx: Tx, ultimate: ConversationId, args: ToolArgs, now:
   if (args.action === 'criteria') {
     const items = (args.criteria ?? []).map((item) => text(item, 'A criterion'))
     if (!items.length) throw new Error('criteria must list at least one')
-    // Rewording keeps what was learned about a criterion with the same text.
-    goal.criteria = items.map(
-      (item) =>
-        goal.criteria.find((old) => old.text === item) ?? { text: item, status: 'open' as const },
-    )
+    goal.criteria = items.map((item) => {
+      const previousProgress = goal.criteria.find((old) => old.text === item)
+      return previousProgress ?? { text: item, status: 'open' as const }
+    })
     return { answer: `Goal ${goal.id} has ${items.length} criteria.` }
   }
   if (args.action === 'decide') {
@@ -177,7 +180,8 @@ export async function act(tx: Tx, ultimate: ConversationId, args: ToolArgs, now:
   if (args.action === 'failed') {
     const found = criterion()
     found.tries = (found.tries ?? 0) + 1
-    if (found.tries >= TRIES) found.status = 'blocked'
+    const retriesExhausted = found.tries >= TRIES
+    if (retriesExhausted) found.status = 'blocked'
     const open = goal.criteria.filter((item) => item.status === 'open').length
     return {
       answer:
@@ -215,61 +219,65 @@ export async function act(tx: Tx, ultimate: ConversationId, args: ToolArgs, now:
   }
 }
 
-/** The report card's model text: what @ultimate (or the user, ending it) should take from it. */
 const reportText = (goal: Goal) =>
   goal.ended?.by === 'user'
     ? `The user ended hands-off goal ${goal.id}. From now on ask them as usual.`
     : `Hands-off goal ${goal.id} ended (${goal.ended?.outcome}); its report card is here for the user. From now on ask them as usual.`
 
-/**
- * Goal `goal`'s card of `kind` for @ultimate, delivered by a task created in `tx`, the commit that changed the goal.
- * The start card says only that the user started it: what @ultimate may do comes from the goal note, built from the
- * goal as it is when the input runs, so a start still queued after the user ended the goal grants nothing.
- */
-async function card(host: ExtensionHost, tx: Tx, kind: 'goal.started' | 'goal.report', goal: Goal) {
+async function goalNotice(
+  host: ExtensionHost,
+  tx: Tx,
+  kind: 'goal.started' | 'goal.report',
+  goal: Goal,
+) {
   const to = await ultimateOf(tx)
   if (to === undefined) throw new Error('@ultimate has no conversation yet')
-  await deliver(host, tx, {
+  const requestId = `${kind}:${goal.id}`
+  const data = { goal: goal.id }
+  await host.need(ConversationsApi).submitAfter(
+    tx,
     to,
-    goal: goal.id,
-    kind,
-    content:
-      kind === 'goal.started' ? `The user started hands-off goal ${goal.id}.` : reportText(goal),
-  })
+    kind === 'goal.started'
+      ? {
+          type: 'input',
+          requestId,
+          content: `The user started hands-off goal ${goal.id}.`,
+          entry: { kind, data },
+          whenBusy: 'followUp',
+        }
+      : {
+          type: 'write',
+          requestId,
+          entry: {
+            kind,
+            data,
+            model: [{ role: 'user', content: reportText(goal), timestamp: Date.now() }],
+          },
+        },
+  )
 }
 
-/** `name` of an action's arguments; the helpers above validate it. */
 const field = (args: unknown, name: string) =>
   args && typeof args === 'object' ? (args as Record<string, unknown>)[name] : undefined
 
-/** In the commit that changes goal `goal`: a task that brings its reminder in line once the change is durable. */
-const sync = (host: ExtensionHost, tx: Tx, goal: number) =>
-  tx.createTask(
-    reminderTask(host, Goals),
-    { goal },
-    {
-      conversationId: ROOT_CONVERSATION_ID,
-      ownership: { kind: 'conversation' },
-      background: true,
-    },
-  )
+const enqueueReminderSync = (host: ExtensionHost, tx: Tx, goal: number) =>
+  enqueue(tx, reminderTask(host, Goals), goal)
 
-/** Starting and ending a goal is the user's grant; @ultimate only finishes one through its tool. */
 export const userActions = ['start', 'end']
 export const actions = {
   start: implementAction(StartAction, (args, { host }) =>
     host.harness().commit(async (tx) => {
-      const goal = await start(tx, field(args, 'text'), Date.now())
-      await card(host, tx, 'goal.started', goal)
-      await sync(host, tx, goal.id)
-      return copy(goal)
+      const goal = await start(tx, field(args, 'text'), Date.now(), field(args, 'proposal'))
+      await goalNotice(host, tx, 'goal.started', goal)
+      await enqueueReminderSync(host, tx, goal.id)
+      return detachGoal(goal)
     }, context),
   ),
   end: implementAction(EndAction, (_args, { host }) =>
     host.harness().commit(async (tx) => {
       const goal = await end(tx, { at: Date.now(), by: 'user', outcome: 'ended' })
-      await card(host, tx, 'goal.report', goal)
-      await sync(host, tx, goal.id)
+      await goalNotice(host, tx, 'goal.report', goal)
+      await enqueueReminderSync(host, tx, goal.id)
       return goal
     }, context),
   ),
@@ -279,10 +287,9 @@ export const actions = {
         (item) => item.id === field(args, 'goal'),
       )
       const entry = field(args, 'entry')
-      // Only the screenshots a decision names, not any entry by id.
-      if (!goal?.decisions.some((decision) => decision.images === entry))
-        throw new Error('No decision of that goal has these images')
-      return imagesOf(await tx.entry(entry as EntryId)).map(({ data, mimeType }) => ({
+      const decisionOwnsImages = goal?.decisions.some((decision) => decision.images === entry)
+      if (!decisionOwnsImages) throw new Error('No decision of that goal has these images')
+      return imagesOf(await tx.entry(parseEntryId(Number(entry)))).map(({ data, mimeType }) => ({
         data,
         mimeType,
       }))
@@ -291,15 +298,22 @@ export const actions = {
 }
 
 export default function goalExtension(host: ExtensionHost) {
-  // Optional: without automations a goal runs as before, with no reminder.
-  host.want(AutomationsApi)
+  host.need(AutomationsApi)
+  host.react(
+    'rewound',
+    [Rewound],
+    async (tx, { data }) => {
+      if ((await ultimateOf(tx)) === data.conversation)
+        delete (await tx.doc(Noted, data.conversation)).note
+    },
+    { from: 'now' },
+  )
   return defineExtension({
     name: 'goal',
-    tasks: [deliverTask(host), reminderTask(host, Goals)],
+    tasks: [reminderTask(host, Goals)],
     hooks: [
       hook(GenerationTask, {
-        // Pi upstream: @earendil-works/pi-durable@1.5.0 — patched transactional beforeInput hook.
-        // A per-run note while a goal is open, never a system-prompt section, keeps the prompt cached.
+        // Pi upstream: @earendil-works/pi-durable@1.8.0 — patched transactional beforeInput hook.
         beforeInput: async (input, { tx, conversationId }) => {
           if ((await ultimateOf(tx)) !== conversationId) return undefined
           const goal = await openGoal(tx)
@@ -307,21 +321,28 @@ export default function goalExtension(host: ExtensionHost) {
           const reminded =
             input.kind === 'automations.fired' &&
             (input.data as { id?: string } | undefined)?.id === goal.reminder
-          return {
-            entries: [
+          const note = noteText(goal)
+          const head = (await tx.latestHeadMarker(conversationId))?.id ?? 0
+          const restartBeforeInput = (await tx.doc(InboxDoc, conversationId)).items.some(
+            (item) => item.mode === 'write' && item.entry.head !== undefined,
+          )
+          const noted = await tx.doc(Noted, conversationId)
+          const inContext = noted.note === note && noted.head === head && !restartBeforeInput
+          if (inContext && !reminded) return undefined
+          noted.note = note
+          noted.head = head
+          const goalNote = {
+            kind: 'goal.note',
+            data: { goal: goal.id },
+            model: [
               {
-                kind: 'goal.note',
-                data: { goal: goal.id },
-                model: [
-                  {
-                    role: 'user' as const,
-                    content: noteText(goal, reminded),
-                    timestamp: Date.now(),
-                  },
-                ],
+                role: 'user' as const,
+                content: reminded ? noteText(goal, true) : note,
+                timestamp: Date.now(),
               },
             ],
           }
+          return { entries: [goalNote] }
         },
       }),
     ],
@@ -329,10 +350,21 @@ export default function goalExtension(host: ExtensionHost) {
       defineTool({
         name: 'goal',
         deferred: true,
+        replay: 'unsafe',
         description:
-          "The hands-off goal the user put you on (only while one is open; the goal note names it): criteria {criteria: [...]} writes what done means, each checkable; decide {question, picked, reason, conversation?, images?} records a decision you took instead of asking the user (images: \"latest\" or an entry id of your conversation with screenshots you judged); met {n} / failed {n} mark criterion n; finish {outcome: 'met' | 'blocked', summary} ends the goal and leaves the report card; pause {reason} when you are truly blocked on the user stops the 30-minute goal reminder and shows them what you wait on, resume turns it back on once you can go on.",
+          "propose {text} shows the user a card with a hands-off goal they start with one press, never starting it yourself; call it directly, not from codemode, or no card shows. The hands-off goal the user put you on (only while one is open; the goal note names it): criteria {criteria: [...]} writes what done means, each checkable; decide {question, picked, reason, conversation?, images?} records a decision you took instead of asking the user (images: \"latest\" or an entry id of your conversation with screenshots you judged); met {n} / failed {n} mark criterion n; finish {outcome: 'met' | 'blocked', summary} ends the goal and leaves the report card; pause {reason} when you are truly blocked on the user stops the 30-minute goal reminder and shows them what you wait on, resume turns it back on once you can go on.",
         parameters: obj({
-          action: strEnum(['criteria', 'decide', 'met', 'failed', 'finish', 'pause', 'resume']),
+          action: strEnum([
+            'propose',
+            'criteria',
+            'decide',
+            'met',
+            'failed',
+            'finish',
+            'pause',
+            'resume',
+          ]),
+          text: opt(str()),
           criteria: opt(arr(str())),
           n: opt(int({ minimum: 1 })),
           question: opt(str()),
@@ -343,17 +375,26 @@ export default function goalExtension(host: ExtensionHost) {
           outcome: opt(strEnum(['met', 'blocked'])),
           summary: opt(str()),
         }),
-        // Not replay-safe (the default): an interrupted call is never rerun, so a decision is recorded at most once.
         async execute(args, api, ctx) {
-          // A side chat decides as @ultimate's main.
-          const caller = await actingAs(host, api.conversationId, ctx)
           const result = await api.commit(async (tx) => {
-            if ((await ultimateOf(tx)) !== caller)
+            if ((await ultimateOf(tx)) !== api.conversationId)
               throw new Error('Only @ultimate keeps the hands-off goal.')
-            const acted = await act(tx, caller, args, Date.now())
-            if (acted.ended) await card(host, tx, 'goal.report', acted.ended)
+            const acted = await act(
+              tx,
+              api.conversationId,
+              {
+                ...args,
+                conversation:
+                  args.conversation === undefined
+                    ? undefined
+                    : parseConversationId(args.conversation),
+                images: typeof args.images === 'number' ? parseEntryId(args.images) : args.images,
+              },
+              Date.now(),
+            )
+            if (acted.ended) await goalNotice(host, tx, 'goal.report', acted.ended)
             const changed = acted.sync ?? acted.ended?.id
-            if (changed !== undefined) await sync(host, tx, changed)
+            if (changed !== undefined) await enqueueReminderSync(host, tx, changed)
             return acted
           }, ctx)
           return { output: [{ type: 'text', text: result.answer }] }

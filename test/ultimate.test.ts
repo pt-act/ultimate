@@ -1,6 +1,6 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { afterAll, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import {
   fauxAssistantMessage,
   fauxProvider,
@@ -21,10 +21,14 @@ import { fauxServer, seedTally, sourceCopy, temp, removeTemp, until, post } from
 type Server = Awaited<ReturnType<typeof fauxServer>>
 const servers: Server[] = []
 const homes: string[] = []
-// Tests run concurrently, each on its own server; close them all once the file is done.
-afterAll(async () => {
-  await Promise.all(servers.splice(0).map((server) => server.close()))
-  for (const home of homes.splice(0)) await removeTemp(home)
+// Run the file's tests sequentially: five fixture boots on one worker delayed each other by 7-22 s under bounded load;
+// sequential boots took 2-7 s. Close each test's servers and remove its home when it ends: one afterAll closing all ten
+// and removing ten source copies took over 5 s under load, as each synchronous SQLite close blocks the event loop.
+afterEach(async () => {
+  const closing = servers.splice(0)
+  const taken = homes.splice(0)
+  await Promise.all(closing.map((server) => server.close()))
+  await Promise.all(taken.map(removeTemp))
 })
 function textOf(content: unknown): string {
   return typeof content === 'string'
@@ -37,8 +41,9 @@ async function fixture(onRequest?: (text: string, home: string) => Promise<void>
   const home = await temp('ultimate-agent-')
   homes.push(home)
   const root = await sourceCopy(home)
-  // The repository's coordinator overlay pins a Claude Code model no test can run; tests pin their own.
+  // The repository's overlays append its own rules (and the coordinator's pins a Claude Code model no test can run); tests write their own.
   await rm(join(root, '.ultimate/agents/coordinator.md'))
+  await rm(join(root, '.ultimate/agents/ultimate.md'))
   await mkdir(join(home, '.ultimate/agents'), { recursive: true })
   await writeFile(
     join(home, '.ultimate/agents/dice.md'),
@@ -69,16 +74,24 @@ async function fixture(onRequest?: (text: string, home: string) => Promise<void>
       const text = textOf(last.content)
       requests.push(text)
       await onRequest?.(text, home)
-      if (last.role === 'user' && text.startsWith('BRANCH '))
-        return fauxAssistantMessage([fauxToolCall('branch', JSON.parse(text.slice(7)))], {
+      // A command is any input since the last answer, not only the last one: a late message from an earlier branch
+      // can join the same request after it, and the command would never run.
+      const command =
+        transcript.messages
+          .slice(transcript.messages.findLastIndex((message) => message.role === 'assistant') + 1)
+          .filter((message) => message.role === 'user')
+          .map((message) => textOf(message.content))
+          .find((input) => /^(BRANCH|CODE|SEND) /.test(input)) ?? ''
+      if (command.startsWith('BRANCH '))
+        return fauxAssistantMessage([fauxToolCall('branch', JSON.parse(command.slice(7)))], {
           stopReason: 'toolUse',
         })
-      if (last.role === 'user' && text.startsWith('CODE '))
-        return fauxAssistantMessage([fauxToolCall('codemode', { code: text.slice(5) })], {
+      if (command.startsWith('CODE '))
+        return fauxAssistantMessage([fauxToolCall('codemode', { code: command.slice(5) })], {
           stopReason: 'toolUse',
         })
-      if (last.role === 'user' && text.startsWith('SEND '))
-        return fauxAssistantMessage([fauxToolCall('message', JSON.parse(text.slice(5)))], {
+      if (command.startsWith('SEND '))
+        return fauxAssistantMessage([fauxToolCall('message', JSON.parse(command.slice(5)))], {
           stopReason: 'toolUse',
         })
       return fauxAssistantMessage(
@@ -116,7 +129,7 @@ async function ask(server: Server, id: ConversationId, text: string) {
   await (await conversation.submit({ type: 'input', content: text }, context)).wait(context)
 }
 
-it.concurrent('ships a resident Ultimate definition with valid tools; standing addresses create recipients and name both sides', async () => {
+it('ships a resident Ultimate definition with valid tools; standing addresses create recipients and name both sides', async () => {
   const f = await fixture()
   const definition = parseDefinition(
     await readFile(resolve('agents/ultimate.md'), 'utf8'),
@@ -134,20 +147,19 @@ it.concurrent('ships a resident Ultimate definition with valid tools; standing a
   const rootTools = (await f.server.root.agent(context)).tools.map((tool) => tool.name)
   expect(rootTools).not.toContain('branch')
   expect(rootTools).not.toContain('debug')
-  expect(
-    (await f.server.harness.snapshot(Standing, ROOT_CONVERSATION_ID, context))?.dice,
-  ).toBeUndefined()
+  // A resident definition has its conversation from the open, before anything addresses it.
+  const opened = (await f.server.harness.snapshot(Standing, ROOT_CONVERSATION_ID, context))?.dice
+  expect(opened).toEqual(expect.any(Number))
   await ask(f.server, ultimate, 'SEND ' + JSON.stringify({ to: '@dice', text: 'Roll' }))
-  await until(async () =>
-    (await entries(f.server, ultimate)).some((entry) => entry.kind === 'board.reply'),
+  await until(() =>
+    f.requests.some((text) => text.startsWith(`Message from #${ultimate} (@ultimate):`)),
   )
   const dice = (await f.server.harness.snapshot(Standing, ROOT_CONVERSATION_ID, context))!.dice
+  expect(dice).toBe(opened)
   expect((await entries(f.server, dice)).some((entry) => entry.kind === 'board.message')).toBe(true)
-  expect(f.requests.some((text) => text.startsWith(`Message from #${ultimate} (@ultimate):`))).toBe(
-    true,
-  )
-  await until(() =>
-    f.requests.some((text) => text.startsWith(`Reply from #${dice} (@dice) to your message`)),
+  await f.server.harness.waitForIdle(context)
+  expect((await entries(f.server, ultimate)).some((entry) => entry.kind === 'board.reply')).toBe(
+    false,
   )
   expect(
     (await (await f.server.harness.conversation(dice, context))!.agent(context)).tools.map(
@@ -158,19 +170,19 @@ it.concurrent('ships a resident Ultimate definition with valid tools; standing a
 
 // Regression: a branch @ultimate started through codemode's lineage action got a plain prompt, so its answer never
 // reached @ultimate. The action is gone; agents start branches with the `branch` tool.
-it.concurrent('has no lineage action that starts a branch without routing its answer', async () => {
+it('has no lineage action that starts a branch without routing its answer', async () => {
   const f = await fixture()
   await seedTally(f.server.harness)
   const ultimate = await f.subagents.standing('ultimate', context)
   await ask(
     f.server,
     ultimate,
-    `CODE return await ultimate.action('lineage', 'branch', { from: 1, prompt: 'Via action', isolated: false })`,
+    `CODE return await tools.action({extension: 'lineage', action: 'branch', args: { from: 1, prompt: 'Via action', isolated: false }})`,
   )
   const result = (await entries(f.server, ultimate)).findLast(
     (entry) => entry.kind === 'pi.tool-result',
   )!
-  expect(JSON.stringify(result.model)).toContain('Unknown extension action: lineage/branch')
+  expect(JSON.stringify(result.model)).toContain('Unknown action lineage/branch')
   expect(
     (await entries(f.server, ROOT_CONVERSATION_ID)).some((entry) =>
       JSON.stringify(entry).includes('Via action'),
@@ -178,7 +190,7 @@ it.concurrent('has no lineage action that starts a branch without routing its an
   ).toBe(false)
 })
 
-it.concurrent('starts a lineage branch with a message input and caller attribution, returns its answer, and selects roots', async () => {
+it('starts a lineage branch with a message input and caller attribution, returns its answer, and selects roots', async () => {
   const f = await fixture()
   await seedTally(f.server.harness)
   const ultimate = await f.subagents.standing('ultimate', context)
@@ -200,14 +212,14 @@ it.concurrent('starts a lineage branch with a message input and caller attributi
   const message = (await log(f.server)).find((m) => m.text === 'Explore the task')!
   const branch = message.to as ConversationId
   await until(async () =>
-    (await entries(f.server, ultimate)).some((entry) => entry.kind === 'board.reply'),
+    (await log(f.server)).some((m) => m.from === branch && m.to === ultimate && m.report === true),
   )
   expect(await f.server.harness.snapshot(Branch, branch, context)).toMatchObject({
     branch: { from: 1, intent: 'Explore the task' },
   })
   expect(
     (await entries(f.server, branch)).filter((entry) => entry.kind === 'board.message'),
-  ).toMatchObject([{ data: { from: ultimate, text: 'Explore the task', reply: true } }])
+  ).toMatchObject([{ data: { from: ultimate, text: 'Explore the task', reply: false } }])
   expect(await f.server.harness.snapshot(Metadata, branch, context)).toMatchObject({
     title: 'Explore the task',
     label: 'coordinator',
@@ -303,12 +315,13 @@ it.concurrent('starts a lineage branch with a message input and caller attributi
       (m) =>
         m.from === branch &&
         m.to === ultimate &&
-        m.text === `Tool result: Branch #${sameTree.to} started; message ${sameTree.id} sent.`,
+        m.text ===
+          `Tool result: Branch #${sameTree.to} · Same tree started; message ${sameTree.id} sent.`,
     ),
   )
   await until(async () =>
     (await entries(f.server, ultimate)).some((entry) =>
-      JSON.stringify(entry).includes(`Branch #${sameTree.to} started`),
+      JSON.stringify(entry).includes(`Branch #${sameTree.to} · Same tree started`),
     ),
   )
   await f.server.harness.commit(async (tx) => {
@@ -323,7 +336,7 @@ it.concurrent('starts a lineage branch with a message input and caller attributi
   )
 })
 
-it.concurrent('refreshes standing definitions for numeric-address deliveries', async () => {
+it('refreshes standing definitions for numeric-address deliveries', async () => {
   const f = await fixture()
   const dice = await f.subagents.standing('dice', context)
   await writeFile(
@@ -336,7 +349,9 @@ it.concurrent('refreshes standing definitions for numeric-address deliveries', a
     'SEND ' + JSON.stringify({ to: `#${dice}`, text: 'Fresh delivery' }),
   )
   await until(async () =>
-    (await log(f.server)).some((m) => m.from === dice && m.text.includes('Fresh delivery')),
+    (await log(f.server)).some(
+      (m) => m.to === dice && m.text === 'Fresh delivery' && m.state === 'delivered',
+    ),
   )
   expect(await (await f.server.harness.conversation(dice, context))!.agent(context)).toMatchObject({
     instructions: 'Edited numeric recipient.',
@@ -344,25 +359,7 @@ it.concurrent('refreshes standing definitions for numeric-address deliveries', a
   await f.server.harness.waitForIdle(context)
 })
 
-it.concurrent('refreshes standing definitions before delivering automatic replies', async () => {
-  const f = await fixture(async (text, home) => {
-    if (text.startsWith('Message from') && text.includes('\nRoll after edit\n'))
-      await writeFile(
-        join(home, '.ultimate/agents/ultimate.md'),
-        (await readFile(resolve('agents/ultimate.md'), 'utf8')) + '\nEdited reply recipient.',
-      )
-  })
-  const ultimate = await f.subagents.standing('ultimate', context)
-  await ask(f.server, ultimate, 'SEND ' + JSON.stringify({ to: '@dice', text: 'Roll after edit' }))
-  await until(() =>
-    f.requests.some((text) => text.startsWith('Reply from') && text.includes('Roll after edit')),
-  )
-  const agent = await (await f.server.harness.conversation(ultimate, context))!.agent(context)
-  expect(agent.instructions).toContain('Edited reply recipient.')
-  await f.server.harness.waitForIdle(context)
-})
-
-it.concurrent('keeps Ultimate answers to messages replies out of the log, including after reopen', async () => {
+it('keeps Ultimate answers to messages replies out of the log, including after reopen', async () => {
   const f = await fixture()
   const ultimate = await f.subagents.standing('ultimate', context)
   const resident = (await f.server.harness.conversation(ultimate, context))!
@@ -392,7 +389,7 @@ it.concurrent('keeps Ultimate answers to messages replies out of the log, includ
   expect(await log(reopened)).toEqual(before)
 })
 
-it.concurrent('notes an @ultimate overlay as changed instructions and applies its additions', async () => {
+it('notes an @ultimate overlay as changed instructions and applies its additions', async () => {
   const f = await fixture()
   const ultimate = await f.subagents.standing('ultimate', context)
   await ask(f.server, ultimate, 'first')
@@ -425,7 +422,7 @@ async function agentInstructions(f: Awaited<ReturnType<typeof fixture>>, id: Con
   return (await (await f.server.harness.conversation(id, context))!.agent(context)).instructions
 }
 
-it.concurrent('re-applies an updated @ultimate definition on a typed input and notes changed instructions once', async () => {
+it('re-applies an updated @ultimate definition on a typed input and notes changed instructions once', async () => {
   const f = await fixture()
   const ultimate = await f.subagents.standing('ultimate', context)
   const notes = async () =>
@@ -469,7 +466,46 @@ it.concurrent('re-applies an updated @ultimate definition on a typed input and n
   ).toBe(false)
 })
 
-it.concurrent('switches a conversation whose pinned model lost its login to its definition pin at the next input, with a notice', async () => {
+it('re-applies an edited standing definition on a typed input and notes it without docs', async () => {
+  const f = await fixture()
+  const dice = await f.subagents.standing('dice', context)
+  const ultimate = await f.subagents.standing('ultimate', context)
+  const notes = async () =>
+    (await entries(f.server, dice)).filter((entry) => entry.kind === 'prompt.build')
+  await ask(f.server, dice, 'first')
+  await ask(f.server, ultimate, 'first')
+  expect(await notes()).toEqual([])
+  await writeFile(
+    join(f.home, '.ultimate/agents/dice.md'),
+    '---\nname: dice\ndescription: Dice\nresident: true\ntools: [message]\n---\nAnswer in one word.',
+  )
+  await writeFile(join(f.root, 'docs/subagents.md'), 'Changed docs.\n')
+  // A typed input, not a Messages delivery, picks up the edited definition.
+  await ask(f.server, dice, 'second')
+  expect(await agentInstructions(f, dice)).toBe('Answer in one word.')
+  const [note] = await notes()
+  // Only @ultimate hears about changed docs.
+  expect(note.data).toEqual({ instructions: ['~/.ultimate/agents/dice.md'] })
+  expect(note.model?.[0]?.content).toContain('Instructions changed: ~/.ultimate/agents/dice.md')
+  await ask(f.server, dice, 'third')
+  expect(await notes()).toHaveLength(1)
+  // An overlay that stops parsing keeps the instructions it added, with no note.
+  const overlay = join(f.root, '.ultimate/agents/dice-extra.md')
+  await writeFile(overlay, '---\nname: dice\naddTools: []\n---\n\nRoll twice.\n')
+  await ask(f.server, dice, 'fourth')
+  expect(await agentInstructions(f, dice)).toContain('Roll twice.')
+  await writeFile(overlay, '---\nname: dice\naddTools: []\ntools: [read]\n---\n\nRoll twice.\n')
+  await ask(f.server, dice, 'fifth')
+  expect(await agentInstructions(f, dice)).toContain('Roll twice.')
+  expect(await notes()).toHaveLength(2)
+  // Another agent's broken file does not hold @ultimate's own update.
+  const path = join(f.root, 'agents/ultimate.md')
+  await writeFile(path, (await readFile(path, 'utf8')) + '\nNew rule.\n')
+  await ask(f.server, ultimate, 'second')
+  expect(await agentInstructions(f, ultimate)).toContain('New rule.')
+})
+
+it('switches a conversation whose pinned model lost its login to its definition pin at the next input, with a notice', async () => {
   const f = await fixture()
   await writeFile(
     join(f.home, '.ultimate/agents/dice.md'),
@@ -496,7 +532,7 @@ it.concurrent('switches a conversation whose pinned model lost its login to its 
   )
 })
 
-it.concurrent('keeps a model whose login check is pending or failed, and never trades a subscription for a pay-per-token login', async () => {
+it('keeps a model whose login check is pending or failed, and never trades a subscription for a pay-per-token login', async () => {
   const f = await fixture()
   const dice = await f.subagents.standing('dice', context)
   const fallbacks = async () =>
@@ -510,13 +546,28 @@ it.concurrent('keeps a model whose login check is pending or failed, and never t
     (tx) => configure(tx, dice, { model: { provider: 'openrouter', modelId: dead } }),
     context,
   )
-  const check = vi.spyOn(runtime, 'checkAuth').mockResolvedValueOnce({ type: 'api_key' })
-  await ask(f.server, dice, 'pending')
-  check.mockRejectedValueOnce(new Error('claude auth status timed out'))
+  const check = vi
+    .spyOn(runtime, 'checkAuth')
+    .mockRejectedValue(new Error('claude auth status timed out'))
   await ask(f.server, dice, 'failed')
+  // Checked once, off the commit line; the placement keeps the model without checking again.
+  expect(check).toHaveBeenCalledTimes(1)
+  // A failed check is inconclusive and kept only for that input: the next input checks again.
+  check.mockClear()
+  check.mockResolvedValue({ type: 'api_key' })
+  await ask(f.server, dice, 'pending')
+  expect(check).toHaveBeenCalledTimes(1)
   expect(await model()).toEqual({ provider: 'openrouter', modelId: dead })
   expect(await fallbacks()).toEqual([])
   check.mockRestore()
+  // #534457/543286: with the claude-code provider not loaded during an outage, its login type was unknown, so the
+  // subscription rule did not apply and a conversation moved to a pay-per-token provider. A provider that is not
+  // registered is no evidence of a missing login: the model stays and nothing is said.
+  const unloaded = { provider: 'not-loaded', modelId: 'faux-1' }
+  await f.server.harness.commit((tx) => configure(tx, dice, { model: unloaded }), context)
+  await ask(f.server, dice, 'unloaded')
+  expect(await model()).toEqual(unloaded)
+  expect(await fallbacks()).toEqual([])
   // A subscription whose login is really gone takes neither the pay-per-token default nor any first model in the
   // list: it keeps its model and asks once.
   const subscription = { provider: 'openai-codex', modelId: 'gpt-6.1-sol' }

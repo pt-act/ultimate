@@ -2,7 +2,7 @@
  * Workspaces: isolated Git worktrees for conversations and the lander that merges them into their target branch.
  * Other extensions create, look up, land and discard a conversation's worktree through this service.
  */
-import type { Context } from '@earendil-works/chord'
+import type { Context } from '@earendil-works/chord/context'
 import type { ConversationId, Tx } from '@earendil-works/pi-durable'
 import { defineApi } from '../../shared/extension-api.ts'
 import type { git } from '../../lib/git.ts'
@@ -15,27 +15,37 @@ export type WorkspaceService = {
   get: Implementation['get']
   /** Give conversation `id` a new worktree of `cwd`'s repository inside `tx`; throws when `cwd` cannot be isolated. */
   create: Implementation['create']
+  /** Wait for an isolated conversation's checkout to be ready. */
+  ready: Implementation['ready']
   /** Fast-forward the worktree of `id`'s owner to the worktree tip of subagent `id`; returns what landed. */
   land: Implementation['land']
   /** Remove the worktree of `id` without landing it. */
   discard: Implementation['discard']
   /** Free the worktrees of concluded conversations `ids` and their descendants; returns the ones kept (busy, unlanded). */
   release: Implementation['release']
+  /**
+   * After a run of `id` ends, while `current(tx)` holds (no newer run took over): a branch that landed while busy is
+   * concluded now when nothing is under way; when only its own work (a reply, a subagent, a notify, a background command) remains, its starter
+   * wakes once with a `workspaces.still-open` input. A new run or queued input defers to that run's end.
+   */
+  settleLanded: Implementation['settleLanded']
   /** Run `git` with `args` in a directory; rejects with Git's message. Use it instead of spawning Git yourself. */
   git: typeof git
   /** The worktree index document (`ultimate.workspaces` on the root), for reads inside a transaction. */
   doc: typeof Workspaces
+  /** Inside `tx`, check for a queue entry for `id` or a nonterminal lander in its `report` phase for `id`. */
+  landingPending(tx: Tx, id: ConversationId): Promise<boolean>
   /** Make the project folder a Git repository with a first commit, so worktrees and landing work. */
   setupGit(): Promise<void>
 }
 /** Worktrees and landing; core, so `need` it. */
 export const WorkspacesApi = defineApi<WorkspaceService>()('workspaces')
 
-export { CheckRan, SubmissionLanded } from './refs.ts'
+export { CheckRan, SubmissionFailed, SubmissionLanded, LanderReportEntry } from './refs.ts'
 export type { LandedData } from './refs.ts'
 export type BranchesService = {
   /** The conversation that started branch `id`, which hears that its submission landed. */
-  starter(id: ConversationId, ctx: Context): Promise<number | undefined>
+  starter(id: ConversationId, ctx: Context): Promise<ConversationId | undefined>
   /** Inside `tx`: whether branch `id` has work of its own that will wake it again, so a landing leaves it open. */
   working(tx: Tx, id: ConversationId): Promise<boolean>
 }

@@ -1,9 +1,9 @@
 import { request } from 'node:http'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { defineExtension } from '@earendil-works/pi-durable'
 import { describe, expect, it } from 'vitest'
-import { prepareFauxServer as prepareServer, until, post, attach } from './helpers.ts'
+import { notices, prepareFauxServer as prepareServer, until, post, attach } from './helpers.ts'
 import { context } from '../server/harness.ts'
 import type { ServerEvents } from '../shared/protocol.ts'
 import { fixture, orderedSource } from './server-fixture.ts'
@@ -55,7 +55,7 @@ describe('server reload', () => {
 
     // A build that changes no section leaves the system prompt as it was; only the note says so.
     await writeFile(
-      join(options.ultimateRoot, 'extensions/web-only/web.tsx'),
+      join(options.ultimateRoot, 'extensions/web-only/web.solid.tsx'),
       'export default () => "changed"',
     )
     await until(() => server.host.build().id !== second.id)
@@ -134,6 +134,39 @@ describe('server reload', () => {
     expect(entry().server!.loadedAt).toBe(successful)
     expect(server.host.registry.snapshot().extension('counter')).toBe(installed)
   })
+  it('closes the rejected resource and runs the corrected shared opener once', async () => {
+    const source = (version: string, invalid = false) => `
+import { appendFile } from 'node:fs/promises'
+const key = 'shared-opener:test'
+export default (host) => {
+  host.resource(key, () => {
+    const state = { version: '${version}', opens: 0 }
+    host.onOpen(async () => { state.opens++ })
+    host.onClose(() => appendFile(host.home + '/closed.txt', '${version}\\n'))
+    return state
+  })
+  host.resource(key, () => { throw new Error('resource factory called twice') })
+  const tool = { name: 'duplicate', description: 'Test tool', execute: async () => ({}) }
+  return { name: 'shared-opener', tools: ${invalid ? '[tool, tool]' : '[]'} }
+}
+export const actions = {
+  state: (_, { host }) => host.resource(key, () => { throw new Error('resource not published') }),
+}
+`
+    const { server } = await fixture(false, { 'shared-opener': source('rejected', true) })
+    const info = () =>
+      server.system.current().extensions.find((extension) => extension.name === 'shared-opener')
+        ?.server
+    expect(info()?.error).toContain('two tools named duplicate')
+    const file = join(server.host.ultimateRoot, 'extensions/shared-opener/server.ts')
+    await writeFile(file, source('corrected'))
+    server.vite.watcher.emit('change', file)
+    await until(() => !!info()?.loadedAt && !info()?.error)
+    expect(
+      await server.extensions.invoke('shared-opener', 'state', null, new AbortController().signal),
+    ).toEqual({ version: 'corrected', opens: 1 })
+    expect(await readFile(join(server.host.home, 'closed.txt'), 'utf8')).toBe('rejected\n')
+  })
   it('reloads only the owning extension when files or directories are added or removed', async () => {
     const { server } = await fixture(false, {
       a: orderedSource('a'),
@@ -145,6 +178,10 @@ describe('server reload', () => {
     const folder = join(server.host.ultimateRoot, 'extensions/a')
     const file = join(folder, 'new.ts')
     const nested = join(folder, 'nested')
+    // Its test/ folder is not part of an extension: with a test in it, the build names the same extension as before.
+    const built = server.host.build().extensions.a
+    await mkdir(join(folder, 'test'))
+    await writeFile(join(folder, 'test/a.test.ts'), 'export const value = 1')
     for (const change of [
       () => writeFile(file, 'export const value = 1'),
       () => rm(file),
@@ -156,6 +193,7 @@ describe('server reload', () => {
       await until(() => loadedAt('a') !== aLoaded)
       expect(loadedAt('b')).toBe(bLoaded)
     }
+    await until(() => server.host.build().extensions.a === built)
   })
   it('keeps hot reloading extensions after a Vite config change restarts Vite', async () => {
     const { server } = await fixture(true)
@@ -216,5 +254,94 @@ describe('server reload', () => {
     await rm(folder, { recursive: true })
     await until(() => !server.extensions.info().some((extension) => extension.name === 'added'))
     expect(server.host.registry.snapshot().extension('added')).toBeUndefined()
+  })
+  // 2026-11-10 (#561727): a landing deleted a linked user extension's folder and a script then removed the link; its
+  // ENOENT stayed on every instance of the machine until a settings file changed.
+  it('drops a linked extension whose folder was deleted once its dangling link is removed', async () => {
+    const { server, options } = await fixture(true)
+    const info = (name: string) =>
+      server.extensions.info().find((extension) => extension.name === name)
+    const entry = () => info('linked')
+    const target = join(options.userHome, 'elsewhere/linked')
+    const link = join(options.userHome, '.ultimate/extensions/linked')
+    await mkdir(target, { recursive: true })
+    await writeFile(join(target, 'server.ts'), orderedSource('linked'))
+    await mkdir(join(link, '..'), { recursive: true })
+    await symlink(target, link)
+    await until(() => !!entry()?.server?.loadedAt)
+    const gone = new Promise<void>((resolve) => {
+      server.vite.watcher.on('unlink', (file) => {
+        if (file === join(link, 'server.ts')) resolve()
+      })
+    })
+    await rm(target, { recursive: true })
+    await until(() => !!entry()?.server?.error?.includes('ENOENT'))
+    // The watcher's last event for the deleted folder, and the reload it queued: reloads run in order, so a later one
+    // that finished means no earlier one is left to notice the removed link by accident.
+    await gone
+    await writeFile(join(server.host.ultimateRoot, 'extensions/web-only/README.md'), 'Settled')
+    await until(() => info('web-only')?.readme === 'Settled')
+    await rm(link)
+    await until(() => !entry())
+    expect(server.host.registry.snapshot().extension('linked')).toBeUndefined()
+  })
+  // Landing c16450c (2026-11-09) changed a patch together with the extension using it: the extension hot-reloaded while
+  // pnpm install was still relinking the package and failed with "useExchangeTap is not a function".
+  // Landing e58fea8 changed shared/ui-state.ts with extensions that read it: they hot-reloaded into the old core with the
+  // new document definition, every read of the stored document threw, and a lander and a subagent reporter faulted.
+  it('holds extension reloads once the core changed on disk, until the new core loads them', async () => {
+    const { server, options } = await fixture(true)
+    const loaded = server.host.build().extensions.counter
+    const landed = join(options.ultimateRoot, 'shared/landed.ts')
+    await writeFile(landed, 'export const landed = 1\n')
+    await writeFile(
+      join(options.ultimateRoot, 'extensions/counter/value.ts'),
+      "export const value = 'new'",
+    )
+    await until(async () =>
+      (await notices(server)).some((notice) => notice.message.includes('reloads wait')),
+    )
+    expect(server.host.build().extensions.counter).toBe(loaded)
+    // Removing the file before the watcher tracks it raises no unlink event, leaving the held reload stuck.
+    await until(() =>
+      server.vite.watcher.getWatched()[join(options.ultimateRoot, 'shared')]?.includes('landed.ts'),
+    )
+    await rm(landed)
+    await until(() => server.host.build().extensions.counter !== loaded)
+    const installed = server.host.registry.snapshot().extension('counter')!
+    const section = installed.sections![0]
+    expect(await section.render({} as Parameters<typeof section.render>[0], context)).toBe('new')
+  })
+  it('loads no extension while an onBeforeLoad callback still waits, such as for an install', async () => {
+    const install = { installed: true, waiting: 0, finish: () => {} }
+    ;(globalThis as { testInstall?: typeof install }).testInstall = install
+    const { server } = await fixture(false, {
+      gate: `import { defineExtension } from '@earendil-works/pi-durable'
+export default host => {
+  const install = globalThis.testInstall
+  host.onBeforeLoad(async () => {
+    if (install.installed) return
+    install.waiting++
+    await new Promise(resolve => { install.finish = resolve })
+  })
+  return defineExtension({ name: 'gate' })
+}`,
+      user: `import { defineExtension } from '@earendil-works/pi-durable'
+if (!globalThis.testInstall.installed) throw new Error('useExchangeTap is not a function')
+export default defineExtension({ name: 'user' })`,
+    })
+    const path = join(server.host.ultimateRoot, 'extensions/user/server.ts')
+    const entry = () => server.extensions.info().find((extension) => extension.name === 'user')!
+    const loaded = entry().server!.loadedAt
+    // The landing: the facet changes while the package it needs is being installed.
+    install.installed = false
+    await writeFile(path, `${await readFile(path, 'utf8')}\n`)
+    await until(() => install.waiting > 0)
+    expect(entry().server).toMatchObject({ loadedAt: loaded })
+    expect(entry().server!.error).toBeUndefined()
+    install.installed = true
+    install.finish()
+    await until(() => entry().server!.loadedAt !== loaded)
+    expect(entry().server!.error).toBeUndefined()
   })
 })
