@@ -21,6 +21,12 @@ for (const key of Object.keys(process.env))
 for (const key of Object.keys(process.env)) if (key.startsWith('ULTIMATE_')) delete process.env[key]
 // Never use the machine's agy login: tests that need ACP stub its command.
 process.env.ULTIMATE_AGY_COMMAND = join(testTmpdir, 'no-agy')
+// A runner cannot start Chromium's sandbox (its kernel has unprivileged user namespaces restricted, so every launch
+// dies with "No usable sandbox" and the extension reports "Chromium sandboxing failed!"): the browser e2e turns the
+// sandbox off there, and only there, so a developer's machine keeps the sandbox it can start. The knob has to be set
+// here rather than in CI's env, because the loop above removes every ULTIMATE_* variable from the worker; and it is
+// assigned rather than stubbed, so a test's `vi.unstubAllEnvs()` cannot turn the sandbox back on mid-file.
+if (process.env.CI) process.env.ULTIMATE_CHROMIUM_SANDBOX = '0'
 // Test servers, and the previews they start, must never publish on this machine's tailnet: they find no Tailscale CLI.
 process.env.TAILSCALE_COMMAND = join(testTmpdir, 'no-tailscale')
 // No background `git maintenance run --auto --detach` after test commits: Git 2.54 runs it after a source

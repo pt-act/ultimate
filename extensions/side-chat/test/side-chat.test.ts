@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
 import {
@@ -53,12 +53,8 @@ async function fixture(seedMain = true) {
     join(home, '.ultimate/model-families.json'),
     JSON.stringify({ recent: { families } }),
   )
-  // The project is the source copy and its families outrank the user's, so they would shadow the faux ones this
-  // test sets: drop them, and the test's own families decide every model.
-  const projectSettings = join(ultimateRoot, '.ultimate/settings.json')
-  const project = JSON.parse(await readFile(projectSettings, 'utf8')) as { modelFamilies?: unknown }
-  delete project.modelFamilies
-  await writeFile(projectSettings, JSON.stringify(project))
+  // The project is a source copy, whose settings carry no families (see `copySource`), so the families above decide
+  // every model.
   await writeSecret(home, 'OPENAI_API_KEY', 'sk-test')
   const realFetch = globalThis.fetch
   const transcribed: string[] = []
