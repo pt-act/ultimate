@@ -1,22 +1,5 @@
 {
   "extensions": { "enable": ["showme"] },
-  "modelFamilies": {
-    "families": {
-      "lead": {
-        "model": "dl/deepseek/deepseek-v4.1-flash-1017",
-        "thinking": "high",
-        "color": "orange"
-      },
-      "review": { "model": "agentrouter/gpt-6.2-sol", "thinking": "high" },
-      "fast": { "model": "dl/deepseek/deepseek-v4.1-flash-1017" },
-      "default": { "model": "dl/z-ai/glm-5.3-flash", "thinking": "high" },
-      "design": { "model": "dl/z-ai/glm-5.3-flash" },
-      "tiny": { "model": "dl/tencent/hy4-flash", "thinking": "low" }
-    },
-    "assign": {
-      "preview": "fast"
-    }
-  },
   "isolates": {
     "worktree": {
       "setup": [
