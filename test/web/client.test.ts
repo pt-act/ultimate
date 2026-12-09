@@ -39,6 +39,7 @@ it('keeps syncing UI state, selection and theme, writing the theme only when it 
     documentElement: { classList: { toggle } },
   })
   vi.stubGlobal('addEventListener', () => {})
+  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: () => {} }))
   vi.stubGlobal('EventSource', function () {
     return source
   })

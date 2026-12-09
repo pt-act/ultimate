@@ -28,6 +28,10 @@ globalThis.ResizeObserver ??= class {
   unobserve() {}
   disconnect() {}
 }
+globalThis.matchMedia ??= (() => ({
+  matches: true,
+  addEventListener: () => {},
+})) as unknown as typeof matchMedia
 document.head.append(
   Object.assign(document.createElement('style'), {
     textContent: '[popover] { display: block !important }',
