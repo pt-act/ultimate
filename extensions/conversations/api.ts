@@ -28,8 +28,9 @@ export type ConversationsService = {
   /** Read inside `tx` the conversations ever concluded, including those an input or Resume has reopened since. */
   concludedOnceIn(tx: Tx): Promise<Set<ConversationId>>
   /**
-   * Conclude top-level conversations `ids` inside `tx`, as the Conclude action does before it frees their resources
-   * through `Release`; throws for unknown and owned conversations, roots and standing agents. Returns them with every
+   * Conclude conversations `ids` inside `tx`, as the Conclude action does before it frees their resources through
+   * `Release`; throws for unknown conversations, roots and standing agents. The action skips subagents, which conclude
+   * with their owner; an extension may conclude a subagent whose work it knows is over. Returns them with every
    * conversation they own, as the `Concluded` event it emits lists them.
    */
   concludeIn(
@@ -111,10 +112,6 @@ export type PreviewsService = {
 }
 /** The extension point the Conclude action stops previews through; instance provides it. */
 export const Previews = defineApi<PreviewsService>()('conversations.previews')
-/** Stop external sessions and prevent them from restarting until the caller disposes the hold. */
-export const ExternalSessions = defineApi<{
-  stop(ids: readonly ConversationId[]): Promise<Disposable>
-}>()('conversations.external-sessions')
 /**
  * How full a conversation's context is, on that conversation: the one measure the status line and automations' context
  * triggers read. The conversations extension keeps it; a fork starts empty until its first answer.

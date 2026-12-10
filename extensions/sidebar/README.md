@@ -48,7 +48,8 @@ its fold state in `ext.conversations.closedSections` (or `openedSections` for th
   working its epic itself shows `E1 · <title>` first (`EpicLine`); its subagents follow at any depth (`ChildRow`:
   mark, plan chip, role, `#id`, state).
 - **Earlier · N**, then **Concluded · N**, both collapsed: landed branches and older conversations, nested under their
-  source (`branchOf`) with one indent per depth. Isolated rows carry a `#<id>` badge.
+  source (`branchOf`) with one indent per depth. Concluded starts with 50 families, adds older families 50 at a time
+  and keeps the full count in the heading. Isolated rows carry a `#<id>` badge.
 
 Standing agents' rows lead with conversations' `AgentMark`: a tinted tile with a glyph (`U` for @ultimate, a merge for
 the lander, a definition's `icon` and `tint`, else a bot) and a presence dot that pulses while it works and is amber
@@ -62,7 +63,7 @@ model's opinion of a reply:
 
 - **paused**: a parked run (pause).
 - **Working**: its own run, queued input or queued landing. **Subagents working**: a run or queued work in an owned
-  subagent at any depth. **Background running**: a background bash group, test or Antigravity run in this conversation
+  subagent at any depth. **Background running**: a background bash group or test in this conversation
   or any owned subagent, with no foreground work. A branch reads idle only when none of these are underway. The In
   flight list first shows `submitted` or `landing` while the lander has it.
 - **waits on you**: an open question to the user (`preview awaits you` while a preview is up).

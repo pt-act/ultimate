@@ -19,8 +19,6 @@ for (const key of Object.keys(process.env))
 // concurrent tests never see them come back. Inside a preview ULTIMATE_MODEL would otherwise override every model a test
 // expects (#537493: test/default-model.test.ts, which imports no helpers, failed a preview's suite).
 for (const key of Object.keys(process.env)) if (key.startsWith('ULTIMATE_')) delete process.env[key]
-// Never use the machine's agy login: tests that need ACP stub its command.
-process.env.ULTIMATE_AGY_COMMAND = join(testTmpdir, 'no-agy')
 // A runner cannot start Chromium's sandbox (its kernel has unprivileged user namespaces restricted, so every launch
 // dies with "No usable sandbox" and the extension reports "Chromium sandboxing failed!"): the browser e2e turns the
 // sandbox off there, and only there, so a developer's machine keeps the sandbox it can start. The knob has to be set

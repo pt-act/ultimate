@@ -60,7 +60,6 @@ export interface ConversationSummary {
   forkOf?: { conversationId: ConversationId; at: EntryId }
   ownerTaskId?: TaskId
   label?: string
-  external?: string
   title?: string
   cwd?: string
   busy: boolean

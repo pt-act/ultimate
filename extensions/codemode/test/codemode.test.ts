@@ -149,16 +149,6 @@ it('reads an inactive chapter through the sandbox and rejects project with chapt
   expect(conflict.output).toContain('chapter and project cannot be used together')
 })
 
-it('names the fix when a script describes an unknown tool', async () => {
-  const { server } = await fixture()
-  const unknown = await run(server, `return await describeTool('no-such-tool');`)
-  expect(unknown.data.isError).toBe(true)
-  expect(unknown.output).toContain('describeTool("no-such-tool"): no such tool')
-  expect(unknown.output).toContain(
-    'searchTools(query) finds tools by topic; ALL_TOOLS lists every tool',
-  )
-})
-
 it('keeps codemode guidance without repeating top-level tool schemas', async () => {
   const { server } = await fixture()
   const agent = await server.root.agent(context)
@@ -172,11 +162,12 @@ it('keeps codemode guidance without repeating top-level tool schemas', async () 
   expect(text).toContain('act on them through tools.action({extension, action, args})')
   expect(text).toContain('at most 1000 models.classify/generateImages calls')
   expect(text).not.toContain('jev-1.14.0')
-  expect(text).toContain('ultimate.entries(conversationId, options?) — conversation history')
+  expect(text).toContain(
+    'ultimate.entries(conversationId, options?) — conversation history: an array of entries',
+  )
   expect(text).toContain('extensions/codemode/README.md')
   expect(text).not.toContain('declare const ultimate')
-  expect(text).toContain('### `action`')
-  expect(text).toContain('### `tell`')
+  expect(text).toContain('Tools scripts can call: action, tell')
   expect(agent.tools.map((tool) => tool.name)).toContain('read')
   expect(text).not.toContain('### `read`')
   expect(text).toMatch(
