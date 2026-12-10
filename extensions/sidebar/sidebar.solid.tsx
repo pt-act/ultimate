@@ -447,7 +447,7 @@ function ConcludedRows(props: {
       <Show when={remaining() > 0}>
         <div class="flex min-h-7 items-center px-4 pt-1.5 font-mono">
           <Button
-            class="-ml-1.5 px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground hover:bg-accent/60 hover:text-foreground max-md:min-h-11"
+            class="-ml-1.5 px-1.5 py-0.5 text-[0.6563rem] font-normal text-muted-foreground hover:bg-accent/60 hover:text-foreground max-md:min-h-11"
             onClick={() => setLimit((count) => count + concludedBatchSize)}
             size={null}
             variant={null}
