@@ -55,4 +55,8 @@ jobs:
       # The dependency is `playwright-core`, whose CLI is `playwright-core`; it ships no browser of its own, and the
       # browser e2e finds one under ~/.cache/ms-playwright. `--with-deps` pulls the system libraries Chromium needs.
       - run: pnpm exec playwright-core install --with-deps chromium
-      - run: pnpm test:e2e
+      # `test/e2e/vitest.config.ts` runs 8 workers, which suits a development machine. Every worker boots a server and
+      # a browser of its own, and a runner has a fraction of a laptop's cores, so eight at once pushed the heaviest
+      # browser cases past the 60 s limit; two workers keeps them inside it. The flag goes without `--`: pnpm forwards
+      # a `--` to Vitest, which discards everything after it, `--maxWorkers` among them.
+      - run: pnpm test:e2e --maxWorkers=2
