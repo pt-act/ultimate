@@ -3,8 +3,14 @@ import { expect, it } from 'vitest'
 
 /**
  * WCAG contrast for the design tokens, computed the way a browser composites: in gamma-encoded sRGB, with an
- * opacity utility applied over the surface the text sits on. `attachments/contrast.py` composites in linear light
- * and applies one alpha, so its numbers disagree with what a screen reader user sees.
+ * opacity utility applied over the surface the text sits on. Each pair below compares a token at full strength, so a
+ * translucent token is handled by the focus-indicator test instead: that is the one place a token's own alpha would
+ * multiply with a call site's and halve an indicator's contrast.
+ *
+ * What this covers: every token at full strength on the surfaces it is drawn on, every `text-muted-foreground` call
+ * site, and the focus indicator. What it does not: the call sites that still put an alpha on a status or brand token
+ * (`text-warning/80`, `text-error/80`, `text-brand/70` and the like). Those are below AA in the light theme and are
+ * not sampled here, so a green run is not a claim that the whole UI meets AA.
  */
 function oklchToLinear(L: number, C: number, H: number) {
   const h = (H * Math.PI) / 180
@@ -54,6 +60,21 @@ function theme(selector: string): Tokens {
 const light = theme(':root')
 const dark = theme('.dark')
 
+/** Every TypeScript source under a root: a utility class there dims a token as surely as a CSS rule does. */
+const typescript = (roots: string[]) =>
+  roots.flatMap((dir) =>
+    readdirSync(new URL(`../${dir}`, import.meta.url), { recursive: true })
+      .map(String)
+      .filter((path) => path.endsWith('.tsx') || path.endsWith('.ts'))
+      .map(
+        (path) =>
+          [
+            `${dir}/${path}`,
+            readFileSync(new URL(`../${dir}/${path}`, import.meta.url), 'utf8'),
+          ] as const,
+      ),
+  )
+
 /** Every surface a piece of chrome text can sit on. */
 const surfaces = ['background', 'card', 'popover', 'secondary', 'muted', 'accent', 'sidebar']
 it.each([
@@ -84,8 +105,8 @@ it.each([
 })
 
 it('light status colors clear AA on every surface, as text', () => {
-  // Dark theme's are already far above it; light's were the failing pair (success 4.33, warning 3.89).
-  for (const token of ['success', 'warning', 'error'])
+  // Dark's are far above it; light's were the failing ones (success 4.33, warning 3.89, note 2.21).
+  for (const token of ['success', 'warning', 'error', 'note'])
     for (const surface of ['background', 'card', 'muted', 'secondary'])
       expect(contrast(token, 1, surface, light), `--${token} on ${surface}`).toBeGreaterThanOrEqual(
         4.5,
@@ -93,16 +114,12 @@ it('light status colors clear AA on every surface, as text', () => {
 })
 
 it('never dims muted text with a partial opacity modifier', () => {
-  // `text-muted-foreground/70` cannot clear 4.5:1 at any token lightness (an alpha over a light page tops out around
-  // /80), so the token itself is the readable colour. `/0` is the one allowed value: hidden until hovered.
-  const offenders: string[] = []
-  for (const dir of ['web/src', 'extensions'])
-    for (const file of readdirSync(new URL(`../${dir}`, import.meta.url), { recursive: true })) {
-      const path = String(file)
-      if (!path.endsWith('.tsx')) continue
-      const text = readFileSync(new URL(`../${dir}/${path}`, import.meta.url), 'utf8')
-      if (/text-muted-foreground\/(?!0\b)\d/.test(text)) offenders.push(`${dir}/${path}`)
-    }
+  // `/70` puts this token at 3.05:1 on the light page and `/80` at 3.72:1. Clearing 4.5:1 through the modifier would
+  // need the token at L 0.439, which is body text in all but name, so the token is the readable colour and `/0`
+  // (hidden until hovered) is the one value left.
+  const offenders = typescript(['web/src', 'extensions'])
+    .filter(([, text]) => /text-muted-foreground\/(?!0\b)\d/.test(text))
+    .map(([path]) => path)
   expect(offenders).toEqual([])
 })
 
@@ -110,11 +127,27 @@ it.each([
   ['light', light],
   ['dark', dark],
 ])('%s never dims the focus indicator, including the global fallback outline', (_name, tokens) => {
-  // `--ring` is opaque, so a call site's `/50` (or the base-layer `outline-ring/50`) composites it twice. The
-  // fallback outline is what every focusable element gets before it opts into a ring, so it must clear 3:1 too.
+  // A call site's alpha multiplies with the token's, so `ring-ring/50` over an already translucent `--ring` composites
+  // twice. The fallback outline is what every focusable element gets before it opts into a ring.
   const css = readFileSync(new URL('../web/src/index.css', import.meta.url), 'utf8')
-  const dimmed = [...css.matchAll(/\b(?:outline|ring)-ring\/(?!0\b)\d+/g)].map((match) => match[0])
+  const dimmed = [
+    ...[...css.matchAll(/\b(?:outline|ring)-ring\/(?!0\b)\d+/g)].map(
+      (match) => `index.css: ${match[0]}`,
+    ),
+    ...typescript(['web/src', 'extensions']).flatMap(([path, text]) =>
+      [...text.matchAll(/\b(?:outline|ring)-ring\/(?!0\b)\d+/g)].map(
+        (match) => `${path}: ${match[0]}`,
+      ),
+    ),
+  ]
   expect(dimmed).toEqual([])
   for (const surface of surfaces)
     expect(contrast('ring', 1, surface, tokens), `--ring on ${surface}`).toBeGreaterThanOrEqual(3)
+})
+
+it('declares the focus ring opaque, so no call site can halve it', () => {
+  // The maths above reads each token at full strength, so a translucent `--ring` passes it. The token has to be the
+  // place opacity is excluded, because every `/50` at a call site would multiply with it.
+  const css = readFileSync(new URL('../web/src/index.css', import.meta.url), 'utf8')
+  expect(/--ring:\s*oklch\([^)]*\/[^)]*\)/.test(css)).toBe(false)
 })

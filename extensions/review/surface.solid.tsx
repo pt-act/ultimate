@@ -68,7 +68,7 @@ const themeCss = `
   --diffs-font-family: var(--font-mono);
   --diffs-header-font-family: var(--font-sans);
   --diffs-font-size: 0.75rem;
-  --diffs-line-height: 19px;
+  --diffs-line-height: 1.1875rem;
   --diffs-light-bg: var(--background);
   --diffs-dark-bg: var(--background);
   --diffs-addition-color-override: var(--diff-add);

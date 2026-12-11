@@ -40,7 +40,8 @@
   --brand-foreground: oklch(0.98 0.01 300);
   --success: oklch(0.499 0.14 155);
   --warning: oklch(0.525 0.14 70);
-  --note: oklch(0.74 0.11 92);
+  /* Drawn as a note card's icon, and clear of AA as text on the surfaces that card uses, so a label can join it later. */
+  --note: oklch(0.52 0.1 92);
   /* Same red as `--destructive`: both mean "this failed", and as text it now clears AA on chips too. */
   --error: var(--destructive);
   --diff-add: oklch(0.5 0.14 160);
