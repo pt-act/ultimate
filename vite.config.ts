@@ -12,6 +12,13 @@ const solidPlugin = () => solid({ include: [solidFiles, uiSdkSolidBuild, lucideS
 const alias = webAliases(fileURLToPath(new URL('.', import.meta.url)))
 const excludeE2e = ['test/e2e/**', 'extensions/*/test/e2e/**', '.ultimate/extensions/*/test/e2e/**']
 const maxWorkers = 8
+// `extends: false` below drops the root test options, timeouts included, so both projects name them.
+const timeouts = {
+  testTimeout: 30000,
+  // A hung hook or teardown fails within seconds and names its test, instead of stalling the run.
+  hookTimeout: 5000,
+  teardownTimeout: 5000,
+}
 const solidRules = Object.fromEntries(
   Object.entries(solidV2Strict.rules as Record<string, number>)
     .filter(([rule, level]) => rule.startsWith('solid/') && level > 0)
@@ -422,6 +429,7 @@ export default defineConfig({
         plugins: [solidPlugin()],
         resolve: { alias },
         test: {
+          ...timeouts,
           name: 'solid-dom',
           environment: 'jsdom',
           include: [
@@ -435,10 +443,7 @@ export default defineConfig({
         },
       },
     ],
-    testTimeout: 30000,
-    // A hung hook or teardown fails within seconds and names its test, instead of stalling the run.
-    hookTimeout: 5000,
-    teardownTimeout: 5000,
+    ...timeouts,
     maxWorkers,
     // Under an agent (AI_AGENT, CLAUDECODE, …) Vitest picks its minimal reporter, which prints nothing for passing
     // files; the lander's stall watchdog then stops a passing run that is silent for two minutes.
