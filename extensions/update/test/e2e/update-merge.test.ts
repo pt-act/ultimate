@@ -127,8 +127,10 @@ it.concurrent('persists channel switches, guards migrations pre-switch, hands gu
   // Prepare an upstream working clone to push tagged releases + migration guide.
   const pusher = join(home, 'pusher')
   await git(home, 'clone', '-q', upstream, pusher)
-  const pkg = await readFile(join(pusher, 'package.json'), 'utf8')
-  const version = (JSON.parse(pkg) as { version: string }).version
+  const pkg = JSON.parse(await readFile(join(pusher, 'package.json'), 'utf8')) as {
+    version: string
+  }
+  const version = pkg.version
   // A CalVer bump of the patch within the current month: YYYY.M.PATCH+1.
   const nextVersion = version.replace(/\d+$/, (patch) => `${Number(patch) + 1}`)
   const nextTag = `v${nextVersion}`
@@ -142,7 +144,7 @@ it.concurrent('persists channel switches, guards migrations pre-switch, hands gu
   )
   await writeFile(
     join(pusher, 'package.json'),
-    pkg.replace(`"version": "${version}"`, `"version": "${nextVersion}"`),
+    `${JSON.stringify({ ...pkg, version: nextVersion }, null, 2)}\n`,
   )
   await git(pusher, 'add', '-A')
   await commit(pusher, '-m', `release ${nextVersion} with migration`)
