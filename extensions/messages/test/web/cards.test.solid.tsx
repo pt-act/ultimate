@@ -11,11 +11,14 @@ import { renderSolid } from '../../../../test/web/solid-dom-setup.ts'
 import { shellKeys } from '../../../../web/src/sdk/actions.ts'
 import * as client from '../../../../web/src/sdk/client.ts'
 import { writerNow } from '../../../../web/src/sdk/writer.ts'
+import type { StreamedView } from '../../../../shared/protocol.ts'
+import { Transcript as TranscriptView } from '../../../../web/src/app/transcript.solid.tsx'
 import { MessageReference, provide } from '../../../../web/src/sdk/types.ts'
 import { Bubble } from '../../bubble.solid.tsx'
 import { MessagesDoc } from '../../refs.ts'
 import type { Message } from '../../refs.ts'
 import { MessageCall } from '../../tool-cards.solid.tsx'
+import messagesExtension from '../../web.solid.tsx'
 
 const sources = vi.hoisted(() => [] as FakeSource[])
 vi.mock('../../../../web/src/sdk/client.ts', async () => {
@@ -35,8 +38,11 @@ vi.mock('../../../../web/src/sdk/client.ts', async () => {
     fetch,
   })
   return {
-    api: { history: vi.fn<typeof client.api.history>() },
-    reportCompact: () => undefined,
+    api: {
+      history: vi.fn<typeof client.api.history>(),
+      action: vi.fn<() => Promise<Record<string, never>>>(async () => ({})),
+    },
+    reportWhen: () => undefined,
     store,
     uiState: createUiState(undefined),
     registry: createRegistry(),
@@ -62,6 +68,7 @@ const agent = createAgent()
 
 beforeEach(() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }))
+  store.show(1 as never)
   store.start()
   sources.at(-1)!.open()
 })
@@ -102,6 +109,57 @@ it('shows a forwarded screenshot as a zoomable thumbnail from the loaded transcr
   expect(client.api.history).not.toHaveBeenCalled()
 })
 
+it('keeps questions, options and sent responses together after the board trims them', async () => {
+  const questions = [
+    { text: 'Publish?', kind: 'confirm' },
+    { text: 'When?', kind: 'text' },
+  ]
+  const call: ToolCallView = {
+    id: 'ask-1',
+    name: 'ask',
+    args: { text: 'Release plan', questions },
+    status: 'done',
+    output: 'Asked as message 1. Your run ends with this round.',
+    diagnostics: [],
+    images: [],
+  }
+  const reply = {
+    id: 2,
+    from: 'user',
+    re: 1,
+    text: '2: Monday\n\nNote: Before lunch',
+    response: { answers: [{ question: 'When?', answer: 'Monday' }], note: 'Before lunch' },
+  }
+  const transcript = createTranscriptFrame(() => [
+    {
+      kind: 'board.message',
+      data: reply,
+      model: [{ role: 'user', timestamp: 1 }],
+    } as unknown as EntryRecord,
+  ])
+  server.of(1)!.send('view', {
+    conversation: { id: sender },
+    entries: [],
+    docs: {},
+  })
+  const view = renderSolid(() => (
+    <Transcript value={transcript.frame}>
+      <MessageCall call={call} core={null} />
+    </Transcript>
+  ))
+  await settle()
+  server.of(1)!.send('doc', { kind: MessagesDoc.kind, value: { next: 302, messages: [] } })
+  await settle()
+  expect(view.textContent).toMatch(/You answered.*Publish\?Skipped.*When\?Monday.*Before lunch/s)
+  expect(view.querySelector('textarea')).toBeNull()
+  const result = await agent.act({
+    steps: [{ ref: 'Options for question 1 · message 1', action: 'press' }],
+  })
+  expect(result.ok).toBe(true)
+  expect(view.textContent).toContain('Yes')
+  expect(view.textContent).toContain('No')
+})
+
 it('opens the delivered message in the recipient conversation from the agent control', async () => {
   const call: ToolCallView = {
     id: 'post-1',
@@ -116,7 +174,7 @@ it('opens the delivered message in the recipient conversation from the agent con
   const entry = parseEntryId(54)
   onTestFinished(events.on('messages:open', (value) => received(value, writerNow())))
   uiState.set(shellKeys.conversation, sender)
-  uiState.set(shellKeys.surface, 'inbox')
+  uiState.set(shellKeys.surface, 'board')
   const view = renderSolid(() => <MessageCall call={call} core={null} />)
   await settle()
   server.of(1)!.send('doc', {
@@ -166,4 +224,100 @@ it('names each bubble of one codemode script by its board message, so an agent c
   const labels = agent.snapshot().map((entry) => entry.label)
   expect(labels.filter((label) => label?.startsWith('Copy board'))).toHaveLength(2)
   expect(labels.filter((label) => label?.startsWith('Copy reference to board'))).toHaveLength(2)
+})
+
+it('keeps a branch handoff card outside WorkRow while folding a later agent message inside WorkRow', async () => {
+  const branchId = parseConversationId(65)
+  const parentId = parseConversationId(47)
+  await client.registry.setLoaders({
+    'extensions/compact-transcript/web.solid.tsx': async () => ({
+      default: { compact: { when: () => true } },
+    }),
+    'extensions/messages/web.solid.tsx': async () => ({ default: messagesExtension }),
+  })
+  sources.at(-1)!.send('conversations', [
+    { id: parentId, busy: false, title: 'Starter' },
+    { id: branchId, busy: false, title: 'Branch' },
+  ] as never)
+  const usage = {
+    input: 100,
+    output: 10,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 110,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  }
+  const stream = server.of(1)!
+  stream.send('view', {
+    conversation: { id: branchId },
+    entries: [
+      { id: 1, conversationId: branchId, kind: 'pi.reset' },
+      {
+        id: 2,
+        conversationId: branchId,
+        kind: 'pi.system',
+        model: [{ role: 'system', content: 'System', timestamp: 1 }],
+      },
+      {
+        id: 3,
+        conversationId: branchId,
+        kind: 'board.message',
+        data: { id: 10, from: parentId, text: 'Initial handoff brief' },
+        model: [{ role: 'user', content: 'Initial handoff brief', timestamp: 2 }],
+      },
+      {
+        id: 4,
+        conversationId: branchId,
+        kind: 'pi.assistant',
+        model: [
+          {
+            role: 'assistant',
+            stopReason: 'toolUse',
+            timestamp: 3,
+            usage,
+            content: [{ type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'a.ts' } }],
+          },
+        ],
+      },
+      {
+        id: 5,
+        conversationId: branchId,
+        kind: 'board.message',
+        data: { id: 11, from: parentId, text: 'Mid-run steer', delivery: 'steer' },
+        model: [{ role: 'user', content: 'Mid-run steer', timestamp: 4 }],
+      },
+      {
+        id: 6,
+        conversationId: branchId,
+        kind: 'pi.assistant',
+        model: [
+          {
+            role: 'assistant',
+            stopReason: 'stop',
+            timestamp: 5,
+            usage,
+            content: [{ type: 'text', text: 'Finished.' }],
+          },
+        ],
+      },
+    ],
+    docs: {},
+  } as unknown as StreamedView)
+  const view = renderSolid(() => <TranscriptView />)
+  flush()
+  await settle()
+
+  const handoff = view.querySelector('[data-handoff="10"]')
+  expect(handoff).not.toBeNull()
+  expect(handoff?.closest('[data-run-last]')).toBeNull()
+  expect(view.querySelector('[data-entry-id="5"]')).toBeNull()
+
+  const workToggle = view.querySelector<HTMLButtonElement>('button[data-ui="transcript-meta"]')
+  expect(workToggle?.textContent).toContain('1 read')
+  expect(workToggle?.textContent).toContain('1 update')
+  expect(workToggle?.getAttribute('aria-label')).toBe('Show work after #3')
+  workToggle!.click()
+  flush()
+  expect(view.querySelector('[data-ui="transcript-steps"] [data-entry-id="5"]')).not.toBeNull()
+  expect(view.querySelector('[data-ui="transcript-steps"] [data-handoff="10"]')).toBeNull()
 })

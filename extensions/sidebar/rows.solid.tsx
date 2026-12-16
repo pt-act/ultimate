@@ -5,13 +5,13 @@ import {
   ChevronRight,
   CircleX,
   Ellipsis,
-  FileDiff,
   FoldVertical,
   GitBranch,
   Pause,
   Pencil,
 } from '@lucide/solid'
 import { createEffect, createMemo, createSignal, onSettled, Show } from 'solid-js'
+import { Shimmer } from '@/components/ai/shimmer.solid.tsx'
 import { Button } from '@/components/ui/button.solid.tsx'
 import {
   DropdownMenu,
@@ -22,23 +22,15 @@ import {
 import { Form } from '@/components/ui/form.solid.tsx'
 import { Input } from '@/components/ui/input.solid.tsx'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip.solid.tsx'
-import { api, cn, errorMessage, formatAgo, notify, Provided, useProvided } from '@/sdk/solid'
+import { api, cn, errorMessage, formatAgo, notify } from '@/sdk/solid'
 import type { Underway } from '../../lib/underway.shared.ts'
 import { RenameAction } from '../conversations/refs.ts'
-import {
-  ConversationEpic,
-  ConversationPhase,
-  ConversationTask,
-  ConversationTaskChip,
-  FeatureTag,
-} from '../conversations/ui.solid.tsx'
+import { FeatureTag } from '../conversations/ui.solid.tsx'
 import { conversationState } from '../messages/ui.solid.tsx'
 import type { ConversationState } from '../messages/ui.solid.tsx'
 import { RunName } from '../subagents/ui.solid.tsx'
-import { Review } from '../workspaces/ui.solid.tsx'
 import { compactConversation, shell, useData } from './state.solid.tsx'
 import type { SidebarConversation } from './state.solid.tsx'
-import { RowEnd } from './points.web.ts'
 import { SummaryHistory } from './summaries.solid.tsx'
 
 const waitingTone = 'text-amber-700 dark:text-amber-300'
@@ -220,24 +212,17 @@ export function Row(props: {
   const state = createMemo(() => conversationState(facts(), data.logOf(id()), data.timers()))
   const wait = () => (state() === 'awaiting' ? data.labelOf(facts()) : undefined)
   const working = () => (state() === 'working' ? data.underway(id()) : undefined)
-  const phase = useProvided(ConversationPhase, () => (working() === 'self' ? id() : undefined))
   const unseen = () => data.unseen(props.conversation) && !working()
   const activity = () => data.row(id())?.activity
   const feature = () => data.row(id())?.feature
-  const hasActivity = () => !!(phase() || activity())
+  const hasActivity = () => !!activity()
   const latest = () => Math.max(props.conversation.inputAt ?? 0, props.conversation.answerAt ?? 0)
   const hasMetadata = () => !!(feature() || props.conversation.workspace || latest() > 0 || wait())
   const title = () =>
     props.conversation.title ??
     (draft() || props.conversation.workspace ? 'Untitled conversation' : `#${id()}`)
   const mark = () => (
-    <Mark
-      id={id()}
-      state={state()}
-      wait={wait()}
-      unseen={unseen()}
-      working={phase() ? undefined : working()}
-    />
+    <Mark id={id()} state={state()} wait={wait()} unseen={unseen()} working={working()} />
   )
   return (
     <div
@@ -287,9 +272,10 @@ export function Row(props: {
                 if (!draft()) rename.begin()
               }}
             >
-              {title()}
+              <Show when={data.row(id())?.summaryStatus === 'pending'} fallback={title()}>
+                <Shimmer class="max-w-full truncate align-bottom">{title()}</Shimmer>
+              </Show>
             </span>
-            <Provided point={RowEnd} input={{ conversation: id() }} />
           </span>
           <Show when={hasMetadata()}>
             <span class="flex w-full items-center gap-2 pr-5 pl-[18px] font-mono text-[0.625rem] leading-4 text-muted-foreground">
@@ -320,17 +306,6 @@ export function Row(props: {
           </Show>
           <Show when={hasActivity()}>
             <span class="flex w-full min-w-0 items-center gap-1 pr-5 pl-[18px] text-[0.6875rem] leading-4 text-muted-foreground">
-              <Show when={phase()}>
-                {(current) => (
-                  <span class="inline-flex shrink-0 items-center gap-1.5 text-brand">
-                    <span class="size-1.5 shrink-0 animate-pulse-dot rounded-full bg-brand" />
-                    {current().word.charAt(0).toUpperCase() + current().word.slice(1)}
-                  </span>
-                )}
-              </Show>
-              <Show when={phase() && activity()}>
-                <span>·</span>
-              </Show>
               <Show when={activity()}>{(text) => <span class="truncate">{text()}</span>}</Show>
             </span>
           </Show>
@@ -358,38 +333,11 @@ type MenuProps = {
   onConclude?: (conclude: boolean) => void
 }
 export function RowMenu(props: MenuProps) {
-  return (
-    <Show
-      when={
-        props.onRename &&
-        props.conversation.workspace?.state !== 'removed' &&
-        props.conversation.workspace
-      }
-      fallback={<ActionsMenu {...props} />}
-    >
-      {(workspace) => <ReviewMenu {...props} spec={`branch:${workspace().branch}`} />}
-    </Show>
-  )
-}
-
-function ReviewMenu(props: MenuProps & { spec: string }) {
-  const review = useProvided(Review, () => props.spec)
-  return <ActionsMenu {...props} review={review()} />
-}
-
-function ActionsMenu(props: MenuProps & { review?: () => void }) {
   let trigger: HTMLButtonElement | undefined
   let movedFocus = false
   const act = (value: string) => {
-    movedFocus = value === 'rename' || value === 'workspace' || value === 'review'
+    movedFocus = value === 'rename'
     switch (value) {
-      case 'workspace':
-        shell.switchConversation(props.conversation.id)
-        shell.openPanel('info')
-        break
-      case 'review':
-        props.review?.()
-        break
       case 'rename':
         props.onRename?.()
         break
@@ -423,18 +371,6 @@ function ActionsMenu(props: MenuProps & { review?: () => void }) {
         class="w-44"
         finalFocus={() => (movedFocus ? null : (trigger ?? null))}
       >
-        <Show when={props.onRename && props.conversation.workspace}>
-          <DropdownMenuItem class="text-[0.7813rem]" value="workspace">
-            <GitBranch />
-            Workspace details
-          </DropdownMenuItem>
-        </Show>
-        <Show when={props.review}>
-          <DropdownMenuItem class="text-[0.7813rem]" value="review">
-            <FileDiff />
-            Review changes
-          </DropdownMenuItem>
-        </Show>
         <Show when={props.onRename}>
           <DropdownMenuItem class="text-[0.7813rem]" value="rename">
             <Pencil />
@@ -460,64 +396,6 @@ function ActionsMenu(props: MenuProps & { review?: () => void }) {
   )
 }
 
-export function EpicLine(props: { id: ConversationId; working: boolean }) {
-  const epic = useProvided(ConversationEpic, () => props.id)
-  const done = () => epic()?.status === 'done'
-  return (
-    <Show when={epic()}>
-      {(current) => (
-        <Button
-          aria-label={`Open epic ${current().key} of #${props.id}`}
-          class="mx-2 flex h-7 w-[calc(100%-1rem)] min-w-0 items-center justify-start gap-1.5 rounded-md pr-2 pl-5 text-left font-mono text-[0.6563rem] font-normal outline-none hover:bg-sidebar-accent/50 focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset"
-          data-epic-line={props.id}
-          data-ui="sidebar-row"
-          onClick={() => current().open()}
-          size={null}
-          title={`${current().key} · ${current().title}\nWorked directly by #${props.id}`}
-          variant={null}
-        >
-          <span class="w-2 shrink-0 text-muted-foreground">└</span>
-          <span class="flex size-3 shrink-0 items-center justify-center">
-            <Show
-              when={done()}
-              fallback={
-                <span
-                  class={cn(
-                    'size-1.5 rounded-full',
-                    props.working ? 'animate-pulse-dot bg-brand' : 'bg-muted-foreground/40',
-                  )}
-                  data-status={props.working ? 'working' : 'idle'}
-                />
-              }
-            >
-              <CircleCheck class="size-3.5 text-success" />
-            </Show>
-          </span>
-          <span class="min-w-0 flex-1 truncate text-foreground/75">
-            {current().key}
-            <span class="text-muted-foreground"> · {current().title}</span>
-          </span>
-          <span
-            class={cn(
-              'shrink-0 text-[0.625rem]',
-              done() ? 'text-success' : props.working ? 'text-brand' : 'text-muted-foreground',
-            )}
-          >
-            {done() ? 'done' : props.working ? 'working' : 'idle'}
-          </span>
-          <Show when={!done() && current().progress}>
-            {(progress) => (
-              <span class="shrink-0 text-[0.625rem] text-muted-foreground tabular-nums">
-                {progress()}
-              </span>
-            )}
-          </Show>
-        </Button>
-      )}
-    </Show>
-  )
-}
-
 export function ChildRow(props: {
   id: ConversationId
   depth?: number
@@ -525,7 +403,6 @@ export function ChildRow(props: {
   onFold?: () => void
 }) {
   const data = useData()
-  const task = useProvided(ConversationTask, () => props.id)
   const conversation = createMemo(() => data.byConversation(props.id))
   const activity = () => data.row(props.id)?.activity
   const state = createMemo(() =>
@@ -546,10 +423,7 @@ export function ChildRow(props: {
   const shown = () => data.shownId() === props.id
   const title = () =>
     compact()
-      ? [
-          `${conversation().label ?? 'Agent'} · #${props.id}`,
-          task()?.title ?? activity() ?? conversation().title,
-        ]
+      ? [`${conversation().label ?? 'Agent'} · #${props.id}`, activity() ?? conversation().title]
           .filter(Boolean)
           .join('\n')
       : conversation().title
@@ -605,12 +479,6 @@ export function ChildRow(props: {
           state={state()}
           working={working() ? data.underway(props.id) : undefined}
         />
-        <span class="pointer-events-auto contents">
-          <Provided
-            point={ConversationTaskChip}
-            input={{ conversation: props.id, on: `sidebar #${props.id}` }}
-          />
-        </span>
         <span
           class={cn(
             'min-w-0 flex-1 truncate',
@@ -621,9 +489,6 @@ export function ChildRow(props: {
           <Show when={compact()} fallback={<> · #{props.id}</>}>
             <span class="text-muted-foreground"> #{props.id}</span>
           </Show>
-        </span>
-        <span class="pointer-events-auto contents">
-          <Provided point={RowEnd} input={{ conversation: props.id }} />
         </span>
         <Show when={props.fold && !props.fold.open && props.fold}>
           {(fold) => (
@@ -654,10 +519,9 @@ export function ChildRow(props: {
       </div>
       <Show when={!compact()}>
         <span class="pointer-events-none relative line-clamp-2 pl-[18px] text-[0.6875rem] leading-relaxed break-words text-muted-foreground">
-          {task()?.title ??
-            (activity()
-              ? `${working() ? 'Last reply: ' : ''}${activity()}`
-              : (conversation().title ?? 'No reply yet'))}
+          {activity()
+            ? `${working() ? 'Last reply: ' : ''}${activity()}`
+            : (conversation().title ?? 'No reply yet')}
         </span>
       </Show>
     </div>

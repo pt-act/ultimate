@@ -6,10 +6,10 @@
 import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
 import { actionRef, docRef } from '../../shared/extension-api.ts'
 import { defineEvent } from '../../shared/events.ts'
-import type { Remote } from '../entries/refs.ts'
+import type { Answer, QuestionReply, Remote, Via } from '../entries/refs.ts'
 import type { Writer } from '../../shared/events.ts'
 
-export type { DeliveredMessage, Remote } from '../entries/refs.ts'
+export type { Answer, DeliveredMessage, Remote, Via } from '../entries/refs.ts'
 
 /**
  * One question an agent asks the user with a message, as the `message` tool's `questions` argument declares it: the
@@ -60,16 +60,13 @@ export type Message = {
   remote?: Remote
   /** The questions a reply-expected message to the user asks, answered on its card. */
   questions?: Question[]
-  /** A user answer or dismissal that @ultimate settled for the user, not their own click. */
-  via?: Via
   /**
    * Why a question to the user closed without the user: its asker replaced it with question `replacedBy` (the user
    * may still answer it), or its asker was concluded.
    */
   closed?: { replacedBy: number } | { concluded: true }
-} & Partial<Writer>
-/** Where @ultimate settled a question for the user: its conversation, and the user's input it read the answer from. */
-export type Via = { conversation: ConversationId; entry?: EntryId }
+} & Partial<Writer> &
+  QuestionReply
 export type MessagesData = { messages: Message[]; next: number }
 
 /** A branch's question pointer in @ultimate. */
@@ -98,7 +95,7 @@ export const CallerAction = actionRef<
 >('messages', 'caller')
 
 /**
- * `{ messageId, text, dismiss? }` → `{ id }`: @ultimate (or its side chat) settles the user's open question
+ * `{ messageId, text, dismiss? }` → `{ id }`: @ultimate (or one of its threads) settles the user's open question
  * `messageId` for them, from what they said in its chat: `text` is their answer, in their words or the picks read
  * from them, sent to the asker as the user's reply; with `dismiss`, `text` says why it no longer matters and the
  * asker gets a note. The answer records `via`, so the card shows @ultimate settled it. Refused from anyone else.
@@ -107,6 +104,27 @@ export const SettleAction = actionRef<
   { messageId: number; text: string; dismiss?: boolean },
   { id: number }
 >('messages', 'settle')
+
+/** What answers a message: answers to its questions with an optional note, or free text. */
+export type Reply = { answers?: Answer[]; note?: string; text?: string }
+
+/**
+ * `{ messageId, answers?, note? }` or `{ messageId, text }` → `{ id }`: the user answers open message `messageId` with
+ * a reply to its sender, from its questions (`note` goes after the answer lines) or as free text; `id` is the reply's
+ * message id. `in`, the conversation whose transcript showed the card: when it is a thread of the asker's watcher,
+ * the answer's note goes to that thread instead of the watcher, and to nobody when the thread asked. Set
+ * `reopen: true` to answer a manually dismissed card. Fails when the message no longer accepts an answer.
+ */
+export const AnswerAction = actionRef<
+  Reply & { messageId: number; in?: number; reopen?: boolean },
+  { id: number }
+>('messages', 'answer')
+
+/**
+ * `{ messageId }` → `{ id }`: the user closes open message `messageId` without an answer; its sender gets a one-way
+ * note, `id`, that starts no run. Fails when the message no longer waits on the user.
+ */
+export const DismissAction = actionRef<{ messageId: number }, { id: number }>('messages', 'dismiss')
 
 /**
  * Message `message` was posted from `from` to `to`; `reply` whether it waits for an answer, `steer` whether it

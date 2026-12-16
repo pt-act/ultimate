@@ -3,7 +3,8 @@ import type { Context } from '@earendil-works/chord/context'
 import { defineDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { Standing } from '../subagents/api.ts'
-import { AskedCalls, Messages, MessageSent } from './api.ts'
+import { ConversationsApi } from '../conversations/api.ts'
+import { Messages, MessageSent } from './api.ts'
 import type { Message, Question } from './api.ts'
 import type { Via } from './refs.ts'
 import { checkQuestions, gist, openQuestion } from './questions.ts'
@@ -12,8 +13,8 @@ import { UserInputEvent, writerOf } from '../../shared/events.ts'
 import type { Device } from '../../shared/events.ts'
 import { resolveImages } from '../../lib/images.ts'
 import type { ImagesRef } from '../../lib/images.ts'
-import { append } from './log.ts'
-import { parentOf, resolveRecipient, senderName, starterOf } from './addresses.ts'
+import { append, ConversationRequestReceipts } from './log.ts'
+import { actsFor, ownerOf, parentOf, resolveRecipient, senderName, starterOf } from './addresses.ts'
 import { delivery } from './delivery.ts'
 import { checkpointEvery } from '../../shared/checkpoint.ts'
 
@@ -22,16 +23,6 @@ const AtomicallyCommittedCallReceipts = defineDoc<{ ids: Record<string, number> 
   checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'task',
-  initial: () => ({ ids: {} }),
-})
-
-const ConversationRequestReceipts = defineDoc<{ ids: Record<string, number> }>({
-  kind: 'board.requests',
-  checkpointWhen: checkpointEvery(100),
-  version: 1,
-  scope: 'conversation',
-  history: 'latest',
-  fork: 'initial',
   initial: () => ({ ids: {} }),
 })
 
@@ -73,6 +64,9 @@ export async function send(
     note?: boolean
     device?: Device
     via?: Via
+    answeredIn?: ConversationId
+    reopen?: boolean
+    response?: Message['response']
     report?: boolean
     routed?: EntryId
     stillReports?: (tx: Tx) => Promise<boolean>
@@ -104,7 +98,8 @@ export async function send(
     throw new Error(
       `Subagents report to the conversation that started them: message only #${parent}. Your final answer reaches it anyway.`,
     )
-  const to = await resolveRecipient(host, input.to, from, ctx)
+  const addressed = await resolveRecipient(host, input.to, from, ctx)
+  const to = typeof addressed === 'number' ? await ownerOf(host, addressed, ctx) : addressed
   const toOwnSubagent =
     from !== 'user' && typeof to === 'number' && (await parentOf(host, to, ctx)) === from
   if (input.reply === true && from !== 'user' && to !== 'user')
@@ -123,8 +118,11 @@ export async function send(
     branchStarter !== undefined && Object.values(standing ?? {}).includes(branchStarter)
       ? branchStarter
       : primaryId
-  const watcher =
-    watcherId === undefined ? undefined : await host.harness().conversation(watcherId, ctx)
+  const noteTo =
+    options.answeredIn !== undefined && (await actsFor(host, options.answeredIn, ctx)) === watcherId
+      ? options.answeredIn
+      : watcherId
+  const watcher = noteTo === undefined ? undefined : await host.harness().conversation(noteTo, ctx)
   return host.harness().commit(async (tx) => {
     const receipt =
       taskId === undefined ? undefined : await tx.doc(AtomicallyCommittedCallReceipts, taskId)
@@ -135,13 +133,20 @@ export async function send(
     if (requestId !== undefined && requests?.ids[requestId] !== undefined)
       return requests.ids[requestId]
     if (callId !== undefined && receipt?.ids[callId] !== undefined) return receipt.ids[callId]
-    const stillTakes = (m: Message) => (input.dismiss ? openQuestion(m) : answerable(m))
+    const stillTakes = (m: Message) =>
+      input.dismiss ? openQuestion(m) : answerable(m, options.reopen)
     let answersReplaced: number | undefined
     if (answerId !== undefined) {
       const original = (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages.find(
         (m) => m.id === answerId,
       )
       if (!original || !stillTakes(original)) throw new Error('These questions are no longer open')
+      if (
+        options.reopen &&
+        typeof original.from === 'number' &&
+        (await host.need(ConversationsApi).concludedIn(tx)).has(original.from)
+      )
+        throw new Error('This conversation has concluded. Resume it before replying.')
       answersReplaced = replacedBy(original)
     }
     let images: Message['images']
@@ -182,10 +187,10 @@ export async function send(
       ...(report ? { report: true as const } : {}),
       ...(options.routed === undefined ? {} : { routed: options.routed }),
       ...(via ? { via } : {}),
+      ...(options.response ? { response: options.response } : {}),
+      ...(input.dismiss ? { dismissed: true as const } : {}),
       ...(from === 'user' && !via && device ? writerOf(device) : {}),
     })
-    if (to === 'user' && message.reply && typeof from === 'number' && callId !== undefined)
-      (await tx.doc(AskedCalls, from)).calls.push(callId)
     const askerKeepsOneCard =
       to === 'user' &&
       message.reply &&
@@ -200,7 +205,7 @@ export async function send(
     if (watcherId !== undefined) {
       const asked = to === 'user' && message.reply && from !== watcherId && typeof from === 'number'
       const answered =
-        from === 'user' && answerId !== undefined && typeof to === 'number' && to !== watcherId
+        from === 'user' && answerId !== undefined && typeof to === 'number' && to !== noteTo
       const notification = asked
         ? {
             kind: 'board.asked' as const,
@@ -238,7 +243,7 @@ export async function send(
         const { kind, data, content } = notification
         await watcher.admit(tx, {
           type: 'write',
-          requestId: `${kind}:${data.message}`,
+          requestId: `${kind}:${message.id}`,
           entry: { kind, data, model: [{ role: 'user', content, timestamp: Date.now() }] },
         })
       }

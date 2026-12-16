@@ -11,6 +11,7 @@ import {
   Show,
   Switch,
 } from 'solid-js'
+import { Shimmer } from '@/components/ai/shimmer.solid.tsx'
 import { Button } from '@/components/ui/button.solid.tsx'
 import {
   Collapsible,
@@ -26,7 +27,6 @@ import {
 import {
   Provided,
   Slot,
-  useProvided,
   api,
   cn,
   errorMessage,
@@ -42,21 +42,16 @@ import {
 } from '@/sdk/solid'
 import { ConcludeAction, ResumeAction } from '../conversations/refs.ts'
 import type { KeptWork } from '../conversations/types.ts'
-import {
-  AgentMark,
-  ConversationPhase,
-  hiddenConversationIds,
-  useAgentTitle,
-} from '../conversations/ui.solid.tsx'
+import { AgentMark, hiddenConversationIds, useAgentTitle } from '../conversations/ui.solid.tsx'
 import { conversationState, stateTone, stateWord, waitingOnUser } from '../messages/ui.solid.tsx'
 import { StartedDoc } from '../messages/refs.ts'
 import { talkToUltimate } from '../subagents/ui.solid.tsx'
 import { PendingAction } from '../workspaces/refs.ts'
 import { Landed, useLandings } from './landed.solid.tsx'
 import { LanderState } from './lander.solid.tsx'
-import { RowEnd, UnderRow, UnderUltimate } from './points.web.ts'
+import { UnderRow, UnderUltimate } from './points.web.ts'
 import { Project } from './project.solid.tsx'
-import { InFlight, inFlight, MemoryRow, StandingFlights } from './root.solid.tsx'
+import { InFlight, inFlight, StandingFlights } from './root.solid.tsx'
 import { ChildRow, Row, RowMenu } from './rows.solid.tsx'
 import {
   shell,
@@ -67,7 +62,6 @@ import {
   useSidebarData,
   useSidebarState,
 } from './state.solid.tsx'
-import { workingWord } from './ultimate.solid.tsx'
 
 export function Conversations() {
   const data = useSidebarData()
@@ -87,17 +81,12 @@ function Tree() {
   const hidden = createMemo(() =>
     data.topLevel().filter((c) => !standingAgent(c) && data.hidden().has(c.id)),
   )
-  const rootIds = createMemo(() =>
-    listed()
-      .filter((c) => data.roots().has(c.id))
-      .map((c) => c.id),
-  )
-  const landings = useLandings(rootIds)
+  const landings = useLandings()
   const branches = createMemo(() => {
     const result = new Map<ConversationId, ConversationId[]>()
     for (const c of data.topLevel()) {
-      if (data.roots().has(c.id) || !c.branchOf) continue
-      const source = c.branchOf.conversationId
+      const source = data.listedAncestor(c.branchOf?.conversationId)
+      if (source === undefined || source === c.id) continue
       const group = result.get(source) ?? []
       group.push(c.id)
       result.set(source, group)
@@ -106,7 +95,10 @@ function Tree() {
   })
   const flights = createMemo(() => {
     const open = new Set<ConversationId>()
+    const visited = new Set<ConversationId>()
     const visit = (parent: ConversationId) => {
+      if (visited.has(parent)) return
+      visited.add(parent)
       for (const id of branches().get(parent) ?? []) {
         if (data.hidden().has(id)) continue
         if (
@@ -121,7 +113,7 @@ function Tree() {
         visit(id)
       }
     }
-    for (const id of rootIds()) visit(id)
+    for (const id of Object.values(data.standingIds() ?? {})) visit(id)
     return data
       .topLevel()
       .filter((c) => open.has(c.id))
@@ -136,14 +128,22 @@ function Tree() {
     `#${id}`
   const flightIds = createMemo(() => new Set(flights()))
   const earlier = createMemo(() => {
-    const rest = listed().filter((c) => !data.roots().has(c.id) && !flightIds().has(c.id))
+    const rest = listed().filter((c) => !flightIds().has(c.id))
     const ids = new Set(rest.map((c) => c.id))
-    return rest.filter((c) => !c.branchOf || !ids.has(c.branchOf.conversationId)).map((c) => c.id)
+    return rest
+      .filter((c) => {
+        const source = data.listedAncestor(c.branchOf?.conversationId)
+        return source === undefined || !ids.has(source)
+      })
+      .map((c) => c.id)
   })
   const concluded = createMemo(() => {
     const ids = new Set(hidden().map((c) => c.id))
     return hidden()
-      .filter((c) => data.roots().has(c.id) || !c.branchOf || !ids.has(c.branchOf.conversationId))
+      .filter((c) => {
+        const source = data.listedAncestor(c.branchOf?.conversationId)
+        return source === undefined || !ids.has(source)
+      })
       .map((c) => c.id)
   })
   const ultimate = createMemo(() => data.topLevel().find((c) => c.id === data.ultimateId())?.id)
@@ -165,20 +165,16 @@ function Tree() {
     const result = new Map<ConversationId, ConversationId[]>()
     for (const starter of starters()) {
       const { id, by } = starter()
-      if (by === undefined || !shown.has(by)) continue
-      result.set(by, [...(result.get(by) ?? []), id])
+      const agent = data.listedAncestor(by)
+      if (agent === undefined || !shown.has(agent)) continue
+      result.set(agent, [...(result.get(agent) ?? []), id])
     }
     return result
   })
   const nested = createMemo(() => new Set([...standingFlights().values()].flat()))
   const summary = createMemo(() => {
     const id = data.shownTop()
-    if (
-      id === undefined ||
-      data.roots().has(id) ||
-      data.hidden().has(id) ||
-      standingAgent(data.byConversation(id))
-    )
+    if (id === undefined || data.hidden().has(id) || standingAgent(data.byConversation(id)))
       return undefined
     const row = data.row(id)
     if (
@@ -241,7 +237,7 @@ function Tree() {
     )
   }
   const ownBranches = (id: ConversationId, closed: boolean) =>
-    data.roots().has(id) && !closed
+    !closed && (id === data.ultimateId() || standingAgent(data.byConversation(id)))
       ? []
       : (branches().get(id) ?? []).filter(
           (branch) => data.hidden().has(branch) === closed && !flightIds().has(branch),
@@ -258,12 +254,7 @@ function Tree() {
         cancel={() => setWarning(undefined)}
         confirm={confirmConclude}
       />
-      <Project
-        root={rootIds()[0]}
-        shown={rootIds()[0] !== undefined && rootIds()[0] === data.shownTop()}
-      >
-        <For each={rootIds()}>{(id) => tree(id)}</For>
-      </Project>
+      <Project />
       <nav aria-label="Conversations" class="flex flex-col gap-0.5">
         <div class="mb-2 flex flex-col gap-0.5 border-b border-border/60 pb-2">
           <Show when={ultimate()} keyed fallback={<StandingRow />}>
@@ -316,8 +307,10 @@ function Tree() {
           >
             <p class="text-xs leading-relaxed break-words text-muted-foreground">{row().summary}</p>
             <Show when={row().summaryStatus === 'pending' || row().assessmentStatus === 'pending'}>
-              <output class="mt-1 block text-[0.6563rem] text-muted-foreground">
-                {row().summaryStatus === 'pending' ? 'Updating summary…' : 'Assessing reply…'}
+              <output class="mt-1 block text-[0.6563rem]">
+                <Shimmer>
+                  {row().summaryStatus === 'pending' ? 'Updating summary…' : 'Assessing reply…'}
+                </Shimmer>
               </output>
             </Show>
             <Show when={row().summaryStatus === 'error' || row().assessmentStatus === 'error'}>
@@ -471,8 +464,7 @@ type TreeProps = {
 function ConversationTree(props: TreeProps) {
   const data = useData()
   const conversation = createMemo(() => data.byConversation(props.id))
-  const root = () => data.roots().has(props.id)
-  const children = () => (root() ? undefined : data.subagents().get(props.id))
+  const children = () => data.subagents().get(props.id)
   const branches = createMemo(() => (props.nested ? [] : props.branches(props.id, props.closed)))
   const expanded = () => data.expanded().includes(props.id)
   return (
@@ -490,9 +482,6 @@ function ConversationTree(props: TreeProps) {
         </Match>
         <Match when={standingAgent(conversation())}>
           <StandingRow id={props.id} />
-        </Match>
-        <Match when={root()}>
-          <MemoryRow id={props.id} working={data.busy(props.id)} />
         </Match>
       </Switch>
       <Show when={!props.nested}>
@@ -661,13 +650,6 @@ function StandingRow(props: { id?: ConversationId }) {
               </span>
             </Show>
             <span class="shrink-0 font-mono text-[0.625rem] text-muted-foreground">@{name()}</span>
-            <Show when={props.id}>
-              {(id) => (
-                <span class="ml-auto self-center">
-                  <Provided point={RowEnd} input={{ conversation: id() }} />
-                </span>
-              )}
-            </Show>
           </span>
           <span class="flex w-full min-w-0 items-center gap-2 pr-5 font-mono text-[0.625rem] leading-4 text-muted-foreground">
             <Show
@@ -675,14 +657,14 @@ function StandingRow(props: { id?: ConversationId }) {
               fallback={
                 <>
                   <Show
-                    when={state() === 'working' && props.id}
+                    when={state() === 'working'}
                     fallback={
                       <span class={cn('min-w-0 truncate', stateTone[state()])} title={label()}>
                         {stateWord(state(), 0, label())}
                       </span>
                     }
                   >
-                    {(id) => <StandingPhase id={id()} />}
+                    <span class="shrink-0 text-brand">working</span>
                   </Show>
                   <Show when={latest()}>
                     {(at) => (
@@ -705,11 +687,6 @@ function StandingRow(props: { id?: ConversationId }) {
       <Show when={conversation()}>{(row) => <RowMenu conversation={row()} />}</Show>
     </div>
   )
-}
-
-function StandingPhase(props: { id: ConversationId }) {
-  const phase = useProvided(ConversationPhase, () => props.id)
-  return <span class="shrink-0 text-brand">{workingWord(phase())}</span>
 }
 
 export function Seen() {

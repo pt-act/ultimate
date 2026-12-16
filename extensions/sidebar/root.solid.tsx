@@ -1,4 +1,4 @@
-import type { ConversationId } from '@earendil-works/pi-durable'
+import type { ConversationId, LiveState } from '@earendil-works/pi-durable'
 import type { JSX } from '@solidjs/web'
 import { ChevronRight } from '@lucide/solid'
 import { createMemo, For, mapArray, Show } from 'solid-js'
@@ -6,8 +6,8 @@ import { Button } from '@/components/ui/button.solid.tsx'
 import {
   useProvided,
   cn,
+  docRef,
   formatAgo,
-  formatTokens,
   keepLast,
   plural,
   Provided,
@@ -19,28 +19,20 @@ import {
 import { parseConversationId } from '../../lib/ids.shared.ts'
 import { Committed } from '../coding-tools/refs.ts'
 import { ActivityAction } from '../conversations/refs.ts'
-import { AgentMark, ConversationPhase, FeatureTag } from '../conversations/ui.solid.tsx'
-import { MemoryDoc, TallyDoc } from '../lineage/refs.ts'
-import { MEMORY_SURFACE, useOpenMemory } from '../lineage/ui.solid.tsx'
+import { FeatureTag } from '../conversations/ui.solid.tsx'
+import { MemoryDoc } from '../lineage/refs.ts'
 import { conversationState, conversationWait } from '../messages/ui.solid.tsx'
 import { RunsDoc } from '../subagents/refs.ts'
 import { ProgressAction } from '../workspaces/refs.ts'
 import type { WorkspaceIndex } from '../workspaces/types.ts'
-import { CommitCount, Review } from '../workspaces/ui.solid.tsx'
+import { CommitCount } from '../workspaces/ui.solid.tsx'
 import type { Landing } from './landings.web.ts'
 import { earlierKey, foldLines } from './fold.web.ts'
 import type { FoldLine } from './fold.web.ts'
-import { PreviewUp, RowEnd, UnderRow } from './points.web.ts'
-import {
-  ChildRow,
-  EpicLine,
-  RenameField,
-  RowMenu,
-  useRename,
-  workingLabels,
-} from './rows.solid.tsx'
+import { PreviewUp, UnderRow } from './points.web.ts'
+import { ChildRow, RenameField, RowMenu, useRename, workingLabels } from './rows.solid.tsx'
 import { Section } from './section.solid.tsx'
-import { shell, useData, useSidebarState, useSurface } from './state.solid.tsx'
+import { shell, useData, useSidebarState } from './state.solid.tsx'
 import type { SidebarConversation } from './state.solid.tsx'
 import { SummaryHistory } from './summaries.solid.tsx'
 import { workOf } from './work.web.ts'
@@ -55,7 +47,7 @@ export function inFlight(
   if (working) return true
   if (
     landings.some(
-      (event) => event.from === conversation.id && (event.at ?? 0) >= (conversation.inputAt ?? 0),
+      (event) => event.from === conversation.id && event.at >= (conversation.inputAt ?? 0),
     )
   )
     return false
@@ -82,7 +74,6 @@ const appearance = {
 
 function useBranchState(id: () => ConversationId, reviewing: () => boolean) {
   const data = useData()
-  const phase = useProvided(ConversationPhase, () => (data.busy(id()) ? id() : undefined))
   const previewUp = useProvided(PreviewUp, id)
   const facts = createMemo(() => data.facts(id()))
   return createMemo((): { label: string; tone: keyof typeof appearance } => {
@@ -92,16 +83,13 @@ function useBranchState(id: () => ConversationId, reviewing: () => boolean) {
     if (data.parked(id())) return { label: 'paused', tone: 'paused' }
     const state = conversationState(facts(), data.logOf(id()), data.timers())
     if (state === 'working') {
-      const current = phase()
       const work = data.underway(id())
       return {
         label: reviewing()
           ? 'reviewing'
-          : current && !current.waiting
-            ? current.word
-            : work === 'below' || work === 'background'
-              ? workingLabels[work]
-              : 'working',
+          : work === 'below' || work === 'background'
+            ? workingLabels[work]
+            : 'working',
         tone: 'brand',
       }
     }
@@ -115,36 +103,19 @@ function useBranchState(id: () => ConversationId, reviewing: () => boolean) {
   })
 }
 
-function Edits(props: { id: ConversationId; count: number; spec: string }) {
-  const open = useProvided(Review, () => props.spec)
-  const label = () => `+ ${props.count} edit${props.count === 1 ? '' : 's'}`
-  return (
-    <Show when={open()} fallback={<span class="shrink-0">{label()}</span>}>
-      {(review) => (
-        <Button
-          aria-label={`Edits of #${props.id}`}
-          class="shrink-0 font-[inherit] text-[length:inherit] font-normal hover:text-foreground hover:underline"
-          onClick={() => review()()}
-          size={null}
-          title="Review uncommitted changes"
-          variant={null}
-        >
-          {label()}
-        </Button>
-      )}
-    </Show>
-  )
-}
-
 const silentTooLong = 10 * 60_000
+const LiveDoc = docRef<LiveState>('pi.live')
 
 function ActivityLine(props: { id: ConversationId; activity: Activity }) {
   const data = useData()
   const working = () => data.busy(props.id)
-  const idle = () => (props.activity.lastAt === undefined ? 0 : data.now() - props.activity.lastAt)
+  const live = useDocOf(() => props.id, LiveDoc)
+  const idle = () =>
+    props.activity.lastAt === undefined || live()?.generation
+      ? 0
+      : data.now() - props.activity.lastAt
   const silent = () => working() && idle() >= silentTooLong
   const workers = () => props.activity.workers
-  const company = () => (workers() > 0 ? `with ${plural(workers(), 'worker')}` : 'alone')
   return (
     <span
       class="flex min-w-0 items-center gap-1.5 pr-2 pb-0.5 pl-[30px] font-mono text-[0.625rem] leading-4 text-muted-foreground"
@@ -156,8 +127,10 @@ function ActivityLine(props: { id: ConversationId; activity: Activity }) {
           plural(props.activity.turns, 'turn'),
           plural(props.activity.calls, 'call'),
           formatCost(props.activity.cost),
-          company(),
-        ].join(' · ')}
+          workers() > 0 && `with ${plural(workers(), 'worker')}`,
+        ]
+          .filter(Boolean)
+          .join(' · ')}
       </span>
       <Show when={props.activity.lastAt !== undefined && idle() >= 60_000}>
         <span aria-hidden="true" class="shrink-0">
@@ -236,7 +209,6 @@ function PhasedFlightRow(props: {
             >
               {title()}
             </span>
-            <Provided point={RowEnd} input={{ conversation: props.id }} />
           </span>
           <span class="flex w-full min-w-0 items-center gap-1.5 pl-3 font-mono text-[0.625rem] leading-4 text-muted-foreground">
             <Show when={feature()}>
@@ -269,18 +241,15 @@ function PhasedFlightRow(props: {
           class="flex min-w-0 items-center gap-2 pr-2 pb-0.5 pl-[30px] font-mono text-[0.625rem] leading-4 text-muted-foreground"
           data-flight-work={props.id}
         >
-          <Show when={props.work?.commits}>
-            {(commits) => <CommitCount count={commits().count} range={commits().spec} />}
-          </Show>
+          <Show when={props.work?.commits}>{(commits) => <CommitCount count={commits()} />}</Show>
           <Show when={props.work?.edits}>
-            {(edits) => <Edits id={props.id} count={edits().count} spec={edits().spec} />}
+            {(edits) => <span class="shrink-0">+ {plural(edits(), 'edit')}</span>}
           </Show>
         </span>
       </Show>
       <Show when={props.activity}>
         {(activity) => <ActivityLine activity={activity()} id={props.id} />}
       </Show>
-      <EpicLine id={props.id} working={data.busy(props.id)} />
       <Provided point={UnderRow} input={{ conversation: props.id }} />
       <FlightChildren id={props.id} />
     </li>
@@ -400,7 +369,7 @@ function useFlightWork(branches: () => readonly ConversationId[]) {
           ?.map((item) => [item.id, item]),
       ),
   )
-  return (id: ConversationId) => workOf(id, data.index().items[id]?.branch, byId().get(id))
+  return (id: ConversationId) => workOf(data.index().items[id]?.branch, byId().get(id))
 }
 
 type ActivityStats = { turns: number; calls: number; cost: number; lastAt?: number }
@@ -519,7 +488,7 @@ export function InFlight(props: {
       )
         return false
       const agent = runs()?.[child.id]?.agent
-      return agent === 'reviewer' || agent?.startsWith('reviewer-')
+      return agent === 'reviewer'
     })
   return (
     <Show when={props.ids.length > 0}>
@@ -551,9 +520,8 @@ export function InFlight(props: {
 
 const kinds = ['decision', 'fact', 'lesson', 'archive'] as const
 
-export function useMemorySummary(id: () => ConversationId) {
-  const tally = useDocOf(id, TallyDoc)
-  const memory = useDocOf(id, MemoryDoc)
+export function useMemorySummary() {
+  const memory = useDocOf(() => ROOT, MemoryDoc)
   return createMemo(() => {
     const memories = Object.values(memory()?.memories ?? {})
     const counts = kinds
@@ -562,54 +530,6 @@ export function useMemorySummary(id: () => ConversationId) {
         return count ? plural(count, kind) : ''
       })
       .filter(Boolean)
-    const context = tally()
-    return {
-      total: memories.length,
-      tokens: context?.since === undefined ? undefined : (context.briefTokens ?? context.tokens),
-      counts: counts.join(' · ') || 'none yet',
-    }
+    return { total: memories.length, counts: counts.join(' · ') || 'none yet' }
   })
-}
-
-export function MemoryRow(props: { id: ConversationId; working: boolean }) {
-  const surface = useSurface()
-  const openMemory = useOpenMemory()
-  const shown = () => surface() === MEMORY_SURFACE
-  const memory = useMemorySummary(() => props.id)
-  return (
-    <div data-conversation={props.id} data-root-row={props.id}>
-      <Button
-        aria-current={shown() ? 'page' : undefined}
-        aria-label={`Project memory of #${props.id}`}
-        class={cn(
-          'mx-2 flex h-12 w-[calc(100%-1rem)] min-w-0 items-center justify-start gap-2.5 rounded-md pr-2 pl-2 text-left font-normal outline-none hover:bg-sidebar-accent/50 focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset',
-          shown() && 'bg-sidebar-accent hover:bg-sidebar-accent',
-        )}
-        onClick={() => openMemory()}
-        size={null}
-        title="What every new branch starts from · open Memory"
-        variant={null}
-      >
-        <AgentMark name="memory" presence={props.working ? 'working' : undefined} size="md" />
-        <span class="flex min-w-0 flex-1 flex-col">
-          <span class="flex min-w-0 items-baseline gap-1.5">
-            <span class="truncate text-[0.8125rem] leading-5 font-semibold text-foreground">
-              Memory
-            </span>
-            <Show when={memory().tokens !== undefined}>
-              <span
-                class="shrink-0 font-mono text-[0.625rem] text-muted-foreground"
-                title="Tokens every new branch starts from"
-              >
-                {formatTokens(memory().tokens!)}
-              </span>
-            </Show>
-          </span>
-          <span class="truncate font-mono text-[0.625rem] leading-4 text-muted-foreground">
-            {memory().counts}
-          </span>
-        </span>
-      </Button>
-    </div>
-  )
 }

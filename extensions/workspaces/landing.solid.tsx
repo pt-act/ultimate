@@ -5,10 +5,9 @@ import type { JSX } from '@solidjs/web'
 import { createMemo, For, Show } from 'solid-js'
 import { MentionText } from '@/components/markdown/markdown.solid.tsx'
 import { Button } from '@/components/ui/button.solid.tsx'
-import { Fold, Provided, cn, switchConversation, useConversations } from '@/sdk/solid'
+import { Fold, cn, switchConversation, useConversations } from '@/sdk/solid'
 import type { ConversationSubject } from '../conversations/types.ts'
 import { FeatureTag } from '../conversations/ui.solid.tsx'
-import { LandedNote, LandingExtras } from './landing-points.web.ts'
 
 export function Open(props: { id: ConversationId; card: number; entry?: number }) {
   const conversations = useConversations()
@@ -184,18 +183,6 @@ export function LandingCard(props: {
             )}
           </Show>
           {props.children}
-          <Show when={props.tone !== 'failed'}>
-            <Show when={props.submission}>
-              {(submission) => (
-                <Provided
-                  input={{ conversation: props.from, submission: submission() }}
-                  last
-                  point={LandedNote}
-                />
-              )}
-            </Show>
-            <Provided input={{ conversation: props.from }} point={LandingExtras} />
-          </Show>
         </div>
       </section>
     </Fold>

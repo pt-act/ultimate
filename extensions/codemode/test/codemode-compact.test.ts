@@ -1,6 +1,6 @@
 import type { EntryRecord } from '@earendil-works/pi-durable'
 import { expect, it } from 'vitest'
-import { compactEntry } from '../chapters.ts'
+import { compactEntry } from '../history.ts'
 
 const entry = (fields: Record<string, unknown>) =>
   ({ id: 7, conversationId: 1, ...fields }) as unknown as EntryRecord
@@ -38,6 +38,7 @@ it('reads string and block content alike, keeping message text whole and tool ou
             ],
             stopReason: 'error',
             errorMessage: 'overloaded',
+            usage: { input: 5608, output: 50, cost: { total: 0.011716 } },
             diagnostics: [{ big: true }],
           },
         ],
@@ -49,6 +50,7 @@ it('reads string and block content alike, keeping message text whole and tool ou
     role: 'assistant',
     text: 'Running it.',
     tools: [{ name: 'bash', args: '{"command":"pnpm test"}' }],
+    cost: 0.0117,
     stopReason: 'error',
     error: 'overloaded',
   })

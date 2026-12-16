@@ -1,84 +1,155 @@
-import { expect, it, vi } from 'vitest'
-import { due, failing, IDLE_STOP, LEAD, TTL } from '../due.shared.ts'
-import * as keepWarm from '../server.ts'
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
+import { createModels } from '@earendil-works/pi-ai/models'
+import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai/providers/faux'
+import {
+  configure,
+  createRegistry,
+  Harness,
+  MemoryStorage,
+  ROOT_CONVERSATION_ID,
+} from '@earendil-works/pi-durable'
+import { afterEach, expect, it, vi } from 'vitest'
+import { EventFeed } from '../../../server/events.ts'
+import { Metadata } from '../../../server/metadata.ts'
+import { Answered } from '../../conversations/api.ts'
+import { accountResponse } from '../../conversations/summary.ts'
+import { Standing } from '../../subagents/api.ts'
+import { apis, createTestExtensionHost, eventHost, openers, until } from '../../../test/helpers.ts'
+import keepWarm from '../server.ts'
 
-const now = Date.parse('2026-10-24T12:00:00Z')
-const minutes = (count: number) => count * 60_000
-
-it('pings in the last minutes of the cache hour while the user was here recently', () => {
-  expect(due({ now, lastRequest: now - LEAD, inputAt: now - minutes(70) })).toBe(true)
-  expect(due({ now, lastRequest: now - minutes(59), inputAt: now - minutes(59) })).toBe(true)
+const MINUTE = 60_000
+const cleanups: (() => Promise<void>)[] = []
+afterEach(async () => {
+  for (const close of cleanups.splice(0)) await close()
+  vi.useRealTimers()
 })
 
-it('waits while the cache is fresh and never pings a cold one', () => {
-  expect(due({ now, lastRequest: now - minutes(30), inputAt: now - minutes(30) })).toBe(false)
-  expect(due({ now, lastRequest: now - TTL, inputAt: now - minutes(61) })).toBe(false)
+async function fixture(modelId: 'priced' | 'free') {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const models = createModels()
+  const faux = fauxProvider({
+    provider: 'claude-code',
+    models: [
+      { id: 'priced', cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 10 } },
+      { id: 'free' },
+    ],
+  })
+  models.setProvider(faux.provider)
+  const answer = () => {
+    faux.appendResponses([answer])
+    return fauxAssistantMessage('ok')
+  }
+  faux.setResponses([answer])
+  const registry = createRegistry()
+  const harness = await Harness.open(new MemoryStorage(), { models, registry }, context)
+  await harness.root(context)
+  const events = eventHost(() => harness, 'keep-warm')
+  const lifecycle = openers()
+  const services = apis()
+  services.provided.set('conversations', { accountResponse })
+  const notices: string[] = []
+  const host = createTestExtensionHost({
+    ...services,
+    ...events,
+    harness: () => harness,
+    metadata: Metadata,
+    modelRuntime: models,
+    notice: (message: string) => void notices.push(message),
+    onOpen: lifecycle.onOpen,
+  })
+  registry.install(keepWarm(host))
+  const ultimate = await harness.commit(async (tx) => {
+    const { id } = await tx.createConversation({ ownership: { kind: 'ownerless' } })
+    await configure(tx, id, { model: { provider: 'claude-code', modelId } })
+    ;(await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate = id
+    return id
+  }, context)
+  await lifecycle.open()
+  await events.start()
+  harness.resume()
+  cleanups.push(async () => {
+    await events.stop()
+    await lifecycle.close()
+    await harness.close(context)
+  })
+  const tasks = async () =>
+    (await harness.commit((tx) => tx.scanTasks({ kind: 'keep-warm.renew' }, 100), context)).items
+  return {
+    calls: () => faux.state.callCount,
+    tasks,
+    advance: async (ms: number) => {
+      vi.setSystemTime(Date.now() + ms)
+      harness.resume()
+      await harness.waitForIdle(context)
+    },
+    talk: async () => {
+      const conversation = (await harness.conversation(ultimate, context))!
+      await (
+        await conversation.submit({ type: 'input', content: 'x'.repeat(400_000) }, context)
+      ).wait(context)
+      const { entries } = await conversation.context(context)
+      const entry = entries.findLast((e) => e.model?.[0]?.role === 'assistant')!.id
+      await harness.commit(async (tx) => {
+        ;(await tx.doc(Metadata, ultimate)).inputAt = Date.now()
+        await host.emit(tx, Answered, { conversation: ultimate, entry })
+      }, context)
+      await until(events.settled)
+    },
+    notices,
+    pings: async () =>
+      (await harness.snapshot(EventFeed, ROOT_CONVERSATION_ID, context))!.events
+        .filter((event) => event.name === 'keep-warm.ping')
+        .map((event) => event.data),
+  }
+}
+
+it('pings @ultimate 54 minutes after its answer and again after each ping, until 8 h after the last input', async () => {
+  const f = await fixture('priced')
+  await f.talk()
+  const calls = f.calls()
+  const [task] = await f.tasks()
+  expect(task.state.status).toBe('sleeping')
+
+  await f.advance(53 * MINUTE)
+  expect(f.calls()).toBe(calls)
+  await f.advance(MINUTE)
+  await until(async () => f.calls() === calls + 1)
+  await until(async () => (await f.tasks())[0].state.status === 'sleeping')
+
+  await f.advance(54 * MINUTE)
+  await until(async () => f.calls() === calls + 2)
+  expect(await f.pings()).toEqual([
+    { read: expect.any(Number), written: expect.any(Number) },
+    { read: expect.any(Number), written: expect.any(Number) },
+  ])
+
+  for (let hour = 0; hour < 8; hour++) await f.advance(54 * MINUTE)
+  await until(async () => (await f.tasks())[0].state.status === 'terminal')
+  const sent = f.calls()
+  await f.advance(54 * MINUTE)
+  expect(f.calls()).toBe(sent)
+  expect(sent - calls).toBeLessThanOrEqual(9)
+  expect(f.notices).toEqual([])
 })
 
-it('stops once the user has been away 8 hours, and without any input', () => {
-  expect(due({ now, lastRequest: now - LEAD, inputAt: now - IDLE_STOP })).toBe(false)
-  expect(due({ now, lastRequest: now - LEAD })).toBe(false)
-  expect(due({ now, inputAt: now })).toBe(false)
+it('a newer answer takes over and the older task ends without pinging', async () => {
+  const f = await fixture('priced')
+  await f.talk()
+  await f.advance(10 * MINUTE)
+  await f.talk()
+  const calls = f.calls()
+  await f.advance(44 * MINUTE)
+  await until(async () => (await f.tasks()).some((t) => t.state.status === 'terminal'))
+  expect(f.calls()).toBe(calls)
+  await f.advance(10 * MINUTE)
+  await until(async () => f.calls() === calls + 1)
 })
 
-it('does not retry after a failed ping until a newer request', () => {
-  const lastRequest = now - LEAD
-  const inputAt = now - minutes(70)
-  expect(due({ now, lastRequest, inputAt, failedAfter: lastRequest + 1 })).toBe(false)
-  expect(due({ now, lastRequest, inputAt, failedAfter: lastRequest - 1 })).toBe(true)
-})
-
-it('clears a failed ping once a cached @ultimate answer follows it', () => {
-  const failedAt = now - minutes(300)
-  expect(failing(failedAt, now - minutes(355))).toBe(true)
-  expect(failing(failedAt, undefined)).toBe(true)
-  expect(failing(failedAt, now - minutes(10))).toBe(false)
-  expect(failing(undefined, now)).toBe(false)
-})
-
-it('warms Claude Code, and the Anthropic API only under long cache retention', () => {
-  vi.stubEnv('PI_CACHE_RETENTION', undefined)
-  expect(keepWarm.hourLong('claude-code')).toBe(true)
-  expect(keepWarm.hourLong('anthropic')).toBe(false)
-  vi.stubEnv('PI_CACHE_RETENTION', 'long')
-  expect(keepWarm.hourLong('anthropic')).toBe(true)
-  expect(keepWarm.hourLong('openai')).toBe(false)
-  vi.unstubAllEnvs()
-})
-
-it('counts only answers that read or wrote an hour-long cache', () => {
-  vi.stubEnv('PI_CACHE_RETENTION', undefined)
-  const answer = (change: Record<string, unknown>) =>
-    ({
-      role: 'assistant',
-      provider: 'claude-code',
-      model: 'claude-opus-5-5',
-      stopReason: 'stop',
-      usage: { cacheRead: 500_000, cacheWrite: 2_000 },
-      ...change,
-    }) as unknown as Parameters<typeof keepWarm.cached>[0]
-  expect(keepWarm.cached(answer({}))).toBe(true)
-  expect(keepWarm.cached(answer({ stopReason: 'error' }))).toBe(false)
-  expect(keepWarm.cached(answer({ provider: 'openai-codex' }))).toBe(false)
-  expect(keepWarm.cached(answer({ provider: 'anthropic' }))).toBe(false)
-  expect(keepWarm.cached(answer({ usage: { cacheRead: 0, cacheWrite: 0 } }))).toBe(false)
-  vi.unstubAllEnvs()
-})
-
-it('counts a ping only on the provider and model it warmed', () => {
-  const ping = { at: now, provider: 'claude-code', model: 'claude-opus-5-5' }
-  expect(keepWarm.lastOn(ping, { provider: 'claude-code', modelId: 'claude-opus-5-5' })).toBe(ping)
-  expect(keepWarm.lastOn(ping, { provider: 'anthropic', modelId: 'claude-opus-5-5' })).toBe(
-    undefined,
-  )
-  expect(keepWarm.lastOn(ping, { provider: 'claude-code', modelId: 'claude-fable-5-1' })).toBe(
-    undefined,
-  )
-})
-
-it('sends only while not paused and within the hour, checked right before the request', () => {
-  expect(keepWarm.open(false, now - LEAD, now)).toBe(true)
-  expect(keepWarm.open(true, now - LEAD, now)).toBe(false)
-  expect(keepWarm.open(undefined, now - LEAD, now)).toBe(true)
-  expect(keepWarm.open(false, now - TTL, now)).toBe(false)
+it('sends nothing when pi-ai finds the ping does not pay for itself', async () => {
+  const f = await fixture('free')
+  await f.talk()
+  const calls = f.calls()
+  await f.advance(54 * MINUTE)
+  await until(async () => (await f.tasks())[0].state.status === 'terminal')
+  expect(f.calls()).toBe(calls)
 })

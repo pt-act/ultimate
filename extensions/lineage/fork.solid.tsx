@@ -10,19 +10,20 @@ import {
   useConversationId,
   useConversations,
   useConversationSummary,
+  useDoc,
   useTranscript,
 } from '@/sdk/solid'
+import { ThreadDoc } from '../conversations/refs.ts'
 import { ConversationRef } from '../conversations/ui.solid.tsx'
 import { ForkLine } from './fork-line.solid.tsx'
 import { forksOf, forkStart } from './fork.web.ts'
-import { useRoots } from './ui.solid.tsx'
+import { handoffOf } from './handoff.web.ts'
 
 export function forkPoints(source: () => ConversationId | undefined) {
   const conversations = useConversations()
-  const roots = useRoots()
   return createMemo(() => {
     const id = source()
-    if (id === undefined || roots()?.includes(id) !== false) return []
+    if (id === undefined) return []
     return forksOf(conversations(), id).map((fork) => fork.forkOf!.at)
   })
 }
@@ -85,6 +86,8 @@ export function ForkMarker() {
     const own = id()
     return fork && own !== undefined ? forkStart(entries(), own, fork.at) : undefined
   })
+  const fresh = createMemo(() => handoffOf(entries(), id()) !== undefined)
+  const thread = useDoc(ThreadDoc)
   const open = () => {
     const fork = forkOf()!
     const { entry, call } = start()!.reveal
@@ -97,11 +100,11 @@ export function ForkMarker() {
     })
   }
   return (
-    <Show when={start()}>
+    <Show when={summary()?.label !== 'thread' && thread()?.source === undefined && start()}>
       {(point) => (
         <ForkLine
           at={point().at}
-          fresh={point().fresh}
+          fresh={fresh()}
           label={`Open fork source #${forkOf()!.conversationId} of #${id()}${scoped ? ' (docked)' : ''}`}
           onOpen={open}
           source={forkOf()!.conversationId}

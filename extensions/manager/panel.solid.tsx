@@ -22,7 +22,6 @@ import {
   shortenPath,
   ROOT,
   useAction,
-  useDialog,
   useEvent,
   useExtensionUiState,
   useExtensions,
@@ -32,7 +31,7 @@ import type { ExtensionInfo, SystemInfo } from '../../shared/protocol.ts'
 import { ListAction } from '../secrets/refs.ts'
 import type { Secret } from '../secrets/refs.ts'
 import { Heading, Line, Segmented, projectLists, sources, useDescribed } from './parts.solid.tsx'
-import { ExtensionDetails, projectHelpDialog } from './points.web.ts'
+import { ExtensionDetails } from './points.web.ts'
 import { switchScope } from './scope.web.ts'
 import { AdoptProjectSetupAction, DecideAction, DetailsAction, SetExtensionAction } from './refs.ts'
 
@@ -83,7 +82,6 @@ function Diagnostics(props: { messages: readonly string[] }) {
 
 function ProjectSetup(props: { system: SystemInfo }) {
   const project = () => props.system.project
-  const [, setProjectOpen] = useDialog(projectHelpDialog)
   const [busy, setBusy] = createSignal<'local' | 'global' | 'adopt'>()
   const [error, setError] = createSignal<string>()
   const [adopted, setAdopted] = createSignal(false)
@@ -123,20 +121,7 @@ function ProjectSetup(props: { system: SystemInfo }) {
   return (
     <section class="border-b border-border/60 px-3 pt-3 pb-3.5">
       <Heading meta={<span class="font-mono">{project().name}</span>}>Project</Heading>
-      <p class="mt-2 text-[0.75rem] leading-snug text-muted-foreground">
-        {state()}
-        <Show when={project().config}>
-          {' '}
-          <Button
-            size={null}
-            variant={null}
-            class="inline text-[length:inherit] leading-[inherit] font-normal text-brand outline-none hover:underline focus-visible:underline"
-            onClick={() => setProjectOpen(true)}
-          >
-            About this setup
-          </Button>
-        </Show>
-      </p>
+      <p class="mt-2 text-[0.75rem] leading-snug text-muted-foreground">{state()}</p>
       <Segmented
         class="mt-2.5 flex w-full"
         label="Setup for this folder"
@@ -191,42 +176,6 @@ function ProjectSetup(props: { system: SystemInfo }) {
 }
 
 const openSecrets = (name?: string) => events.emit('secrets:open', name ? { name } : {})
-
-function SecretsLine(props: { secrets?: readonly Secret[] }) {
-  const missing = () =>
-    props.secrets?.filter((secret) => !secret.set && !secret.via && secret.declaredBy.length > 0)
-      .length
-  return (
-    <Button
-      size={null}
-      variant={null}
-      aria-label="Open secrets panel"
-      class="group flex w-full items-center gap-2 rounded-none border-b border-border/60 px-3 py-2 text-left font-normal outline-none hover:bg-muted/40 focus-visible:bg-muted/40"
-      onClick={() => openSecrets()}
-    >
-      <Heading class="flex-1 group-hover:text-foreground">
-        <KeyRoundIcon class="size-3" />
-        Secrets
-      </Heading>
-      <Show
-        when={missing()}
-        fallback={
-          <Show when={props.secrets}>
-            <span class="font-mono text-[0.6875rem] text-muted-foreground">
-              {props.secrets?.length ? 'all set' : 'none needed'}
-            </span>
-          </Show>
-        }
-      >
-        <span class="flex items-center gap-1.5 font-mono text-[0.6875rem] text-warning">
-          <span class="size-1.5 rounded-full bg-warning" />
-          {missing()} missing
-        </span>
-      </Show>
-      <ChevronRightIcon class="size-3 text-muted-foreground group-hover:text-foreground" />
-    </Button>
-  )
-}
 
 function RowSecrets(props: { secrets: readonly Secret[]; extension: string }) {
   return (
@@ -564,6 +513,26 @@ function Row(props: {
   )
 }
 
+export function ExtensionsSummary() {
+  const system = useSystem()
+  const counts = createMemo(() => {
+    const extensions = system()?.extensions ?? []
+    return {
+      on: extensions.filter((extension) => extension.enabled && !extension.core).length,
+      failing: extensions.filter((extension) => extension.enabled && extension.server?.error)
+        .length,
+    }
+  })
+  return (
+    <Show when={system()}>
+      {counts().on} on
+      <Show when={counts().failing}>
+        <span class="text-error"> · {counts().failing} failing</span>
+      </Show>
+    </Show>
+  )
+}
+
 export function ExtensionsPanel() {
   const system = useSystem()
   return (
@@ -674,8 +643,7 @@ function ExtensionList(props: { system: SystemInfo }) {
       </p>
       <Diagnostics messages={props.system.extensionDiagnostics} />
       <ProjectSetup system={props.system} />
-      <SecretsLine secrets={secrets.data()} />
-      <div class="sticky top-0 z-10 border-b border-border/60 bg-sidebar/95 px-3 py-2 backdrop-blur-sm">
+      <div class="sticky top-0 z-10 border-b border-border/60 bg-background/95 px-3 py-2 backdrop-blur-sm">
         <div class="flex items-center gap-2">
           <Heading class="flex-1">Changes apply</Heading>
           <Segmented

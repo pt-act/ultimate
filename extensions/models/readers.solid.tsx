@@ -13,7 +13,7 @@ import {
 } from '@/sdk/solid'
 import type { ConversationId } from '@earendil-works/pi-durable'
 import { familyColor } from '../../lib/families.shared.ts'
-import { familiesCache, refresh, refreshFor, thinkingOf } from './family-state.web.ts'
+import { familiesCache, familyOf, refresh, refreshFor, thinkingOf } from './family-state.web.ts'
 import { FamiliesAction, FamilyDoc, SetFamilyAction } from './refs.ts'
 import type { FamilyView } from './refs.ts'
 import { notePick, thinkingDialog } from './state.web.ts'
@@ -62,6 +62,14 @@ export async function selectModel(
   notePick()
 }
 
+export function useConversationFamily() {
+  const current = conversationModel()
+  const families = useFamilies()
+  return createMemo(() =>
+    familyOf(families(), current.ref(), current.thinking(), current.recorded()),
+  )
+}
+
 export const PickContext = createContext<ModelPick | null>(null)
 
 export function useCurrentModel() {
@@ -92,7 +100,7 @@ function conversationModel() {
     model: useCatalogModel(ref),
     thinking: () => agent().thinkingLevel,
     recorded: () => recorded()?.name,
-    loading: () => conversation().loading,
+    loading: () => conversation().loading || recorded() === undefined,
     select: (model: ModelRef, source: string, family: FamilyView | null = null) =>
       selectModel(model, id(), source, family),
     setThinking: (level: ThinkingLevel): Promise<unknown> =>

@@ -21,34 +21,43 @@ import {
   messageItems,
   useExtensions,
   useNow,
+  useTranscript,
 } from '../sdk/hooks.ts'
 import { Contributed, Contribution, RenderedPoint } from '../sdk/contribution.solid.tsx'
 import { ContributionError } from './contribution-error.solid.tsx'
 import { MessageActions } from './message-actions.solid.tsx'
-import { callsStart, toolCallView } from './model.ts'
+import { callsStart, indexTools, toolCallView } from './model.ts'
 import type { ToolResult } from './model.ts'
 import { ToolCallBlock } from './tool-call.solid.tsx'
 import { textOf } from './user-text.ts'
 import { UserView } from './user-turn.solid.tsx'
 
+const emptySlots = new Map<string, ToolSlot>()
+
 export function EntryView(props: {
   entry: EntryRecord
   blocks?: readonly number[]
-  results: Map<string, ToolResult>
-  slots: Map<string, ToolSlot>
-  busy: boolean
+  results?: Map<string, ToolResult>
+  slots?: Map<string, ToolSlot>
+  busy?: boolean
+  actions?: boolean
 }) {
   const extensions = useExtensions()
+  const transcript = useTranscript()
+  const indexed = createMemo(() =>
+    props.results === undefined ? indexTools(transcript()).results : undefined,
+  )
   const renderers = createMemo(() => entryRenderers(extensions(), props.entry.kind))
   return (
     <Contributed
       core={() => (
         <CoreEntry
+          actions={props.actions}
           blocks={props.blocks}
-          busy={props.busy}
+          busy={props.busy ?? false}
           entry={props.entry}
-          results={props.results}
-          slots={props.slots}
+          results={props.results ?? indexed()!}
+          slots={props.slots ?? emptySlots}
         />
       )}
       fallback={(extension, error, inner) => (
@@ -75,6 +84,7 @@ function CoreEntry(props: {
   results: Map<string, ToolResult>
   slots: Map<string, ToolSlot>
   busy: boolean
+  actions?: boolean
 }) {
   const message = () => props.entry.model?.[0]
   return (
@@ -93,6 +103,7 @@ function CoreEntry(props: {
         <Show when={message()?.role === 'assistant' ? (message() as AssistantMessage) : undefined}>
           {(assistant) => (
             <AssistantView
+              actions={props.actions}
               blocks={props.blocks}
               busy={props.busy}
               entry={props.entry}
@@ -154,6 +165,7 @@ export function AssistantView(props: {
   slots: Map<string, ToolSlot>
   busy: boolean
   streaming?: boolean
+  actions?: boolean
 }) {
   const extensions = useExtensions()
   const labels = createMemo(() => messageItems(extensions(), 'answerLabels'))
@@ -306,7 +318,13 @@ export function AssistantView(props: {
       >
         <AssistantNotice message={props.message} />
       </Show>
-      <Show when={ownsNoticeAndActions() && (text() || ended()) ? props.entry : undefined}>
+      <Show
+        when={
+          props.actions !== false && ownsNoticeAndActions() && (text() || ended())
+            ? props.entry
+            : undefined
+        }
+      >
         {(entry) => (
           <MessageActions entry={entry()} text={text()} timestamp={props.message.timestamp} />
         )}

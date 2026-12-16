@@ -17,7 +17,6 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible.solid.tsx'
 import {
-  Provided,
   ROOT,
   api,
   cn,
@@ -36,11 +35,7 @@ import {
 } from '@/sdk/solid'
 import type { ActionRef } from '../../shared/extension-api.ts'
 import { OverviewDoc } from '../conversations/refs.ts'
-import {
-  ConversationTaskChip,
-  FeatureTag,
-  hiddenConversationIds,
-} from '../conversations/ui.solid.tsx'
+import { FeatureTag, hiddenConversationIds } from '../conversations/ui.solid.tsx'
 import { MessagesDoc } from '../messages/refs.ts'
 import { Address } from '../messages/ui.solid.tsx'
 import { WorkspacesDoc } from '../workspaces/refs.ts'
@@ -333,13 +328,6 @@ function ConversationRow(props: { id: ConversationId; tree: TaskTree; place: Pla
             </span>
           </span>
         </Button>
-        <span class="contents [&>button]:ml-1.5 [&>button]:self-center">
-          <Provided
-            input={{ conversation: props.id, on: `task row #${props.id}` }}
-            last
-            point={ConversationTaskChip}
-          />
-        </span>
       </div>
       <For each={tasks()} keyed={(task) => task.id}>
         {(task, index) => <TaskRow task={task()} tree={props.tree} place={below()[index()]} />}

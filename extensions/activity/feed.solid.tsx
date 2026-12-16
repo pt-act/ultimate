@@ -1,24 +1,23 @@
 import type { ConversationId } from '@earendil-works/pi-durable'
-import { CircleX, Cloud, GitFork, GitMerge, ScrollText, TriangleAlert } from '@lucide/solid'
+import { CircleX, Cloud, Flame, GitFork, GitMerge, TriangleAlert } from '@lucide/solid'
 import type { JSX } from '@solidjs/web'
 import { For, Show, createMemo } from 'solid-js'
 import { Button } from '@/components/ui/button.solid.tsx'
-import { cn, events, formatAgo, showSurface, switchConversation } from '@/sdk/solid'
+import { cn, events, formatAgo, formatTokens, showSurface, switchConversation } from '@/sdk/solid'
 import { compareUrl } from '../../lib/compare.shared.ts'
 import { NoticeEvent } from '../../shared/events.ts'
 import type { EventData, EventRecord } from '../../shared/events.ts'
 import { ConversationRef, FeatureTag } from '../conversations/ui.solid.tsx'
-import { Branched, Rooted } from '../lineage/refs.ts'
+import { Branched } from '../lineage/refs.ts'
 import { CheckRan, SubmissionLanded } from '../workspaces/refs.ts'
 import { CommitCount, useGithubRepo } from '../workspaces/ui.solid.tsx'
 import { BackupEvent } from '../cloud/refs.ts'
-import { Escalated } from '../automations/refs.ts'
+import { PingEvent } from '../keep-warm/refs.ts'
 import { activityRules } from './events.web.ts'
 
 export const { filters, shows, tone } = activityRules({
   landed: SubmissionLanded,
   branched: Branched,
-  rooted: Rooted,
   check: CheckRan,
 })
 
@@ -114,12 +113,7 @@ function Landing(props: RowProps<typeof SubmissionLanded>) {
       target={{ conversation: data().conversationId, entry: data().at }}
       title={`Landed ${sha()} on ${data().target}${data().title ? ` · ${data().title}` : ''}`}
       trailing={
-        <CommitCount
-          class="text-muted-foreground"
-          count={data().commitCount}
-          href={href()}
-          range={`${data().base}...${data().sha}`}
-        />
+        <CommitCount class="text-muted-foreground" count={data().commitCount} href={href()} />
       }
     >
       <Show when={data().feature}>
@@ -163,21 +157,6 @@ function Activity(props: { event: EventRecord; now: number }) {
         </Row>
       )
     }
-    if (Rooted.is(event)) {
-      const { id, intent } = event.data
-      return (
-        <Row
-          event={event}
-          icon={<ScrollText class={`${icon} text-brand`} />}
-          now={props.now}
-          target={{ conversation: id }}
-          title={`New root: ${intent}`}
-        >
-          <span class="shrink-0">new root</span>
-          <ConversationRef class={refClass} id={id} title={intent} />
-        </Row>
-      )
-    }
     if (NoticeEvent.is(event)) {
       const { extension, level, message } = event.data
       const warning = level === 'warning'
@@ -197,22 +176,15 @@ function Activity(props: { event: EventRecord; now: number }) {
     }
     if (CheckRan.is(event)) {
       const { command, result, ms } = event.data
-      const flaky = result === 'flaky'
       return (
         <Row
           event={event}
-          icon={
-            flaky ? (
-              <TriangleAlert class={`${icon} text-warning`} />
-            ) : (
-              <CircleX class={`${icon} text-error`} />
-            )
-          }
+          icon={<CircleX class={`${icon} text-error`} />}
           now={props.now}
           target={inConversation(event)}
           title={`Lander check ${result} after ${Math.round(ms / 1000)}s: ${command}`}
         >
-          <span class={cn('shrink-0', flaky ? 'text-warning' : 'text-error')}>check {result}</span>
+          <span class="shrink-0 text-error">check {result}</span>
           <code class={cn(name, 'font-mono text-[0.6875rem]')}>{command}</code>
         </Row>
       )
@@ -237,17 +209,21 @@ function Activity(props: { event: EventRecord; now: number }) {
         </Row>
       )
     }
-    if (Escalated.is(event)) {
-      const { id, reason } = event.data
+    if (PingEvent.is(event)) {
+      const data = event.data
+      const text =
+        'error' in data
+          ? `pinging @ultimate's cache failed: ${data.error}; waits for its next answer`
+          : `kept @ultimate's cache warm: ${formatTokens(data.read)} read, ${formatTokens(data.written)} written`
       return (
         <Row
           event={event}
-          icon={<CircleX class={`${icon} text-error`} />}
+          icon={<Flame class={cn(icon, 'error' in data && 'text-error')} />}
           now={props.now}
-          title={`Automation ${id} escalated: ${reason}`}
+          title={`Keep warm: ${text}`}
         >
-          <Brief label={`${id} escalated`} tone="error">
-            {reason}
+          <Brief label="keep-warm" tone={'error' in data ? 'error' : undefined}>
+            {text}
           </Brief>
         </Row>
       )

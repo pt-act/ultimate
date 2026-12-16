@@ -45,7 +45,7 @@ it('shows who a start went to, what it runs on and where it stands, keeping its 
   const call = subagentCall({
     args: { agent: 'scout', task: 'Count the files', background: true },
     output:
-      'Started subagent 34. Its report wakes you when it answers; no need to call notify.\nIsolate: /work/34\nBranch: scout-34\nWarning: parent has uncommitted changes; they are not in the worktree.',
+      'Started subagent 34. Its report wakes you when it answers.\nIsolate: /work/34\nBranch: scout-34\nWarning: parent has uncommitted changes; they are not in the worktree.',
     details: { conversationId: 34 as ConversationId, background: true },
   })
   const container = renderSolid(() => <SubagentCall call={call} core={null} />)
@@ -98,17 +98,50 @@ it.each([
   expect(body).toContain('Try again later.')
 })
 
-it.each([[{ action: 'stop', id: 34 }], [{ action: 'message', id: 34, text: '   ' }]])(
-  'shows no instruction section for a failed call without one: %j',
-  async (args) => {
-    const call = subagentCall({
-      args,
-      status: 'error',
-      output: 'Subagent 34 is not running.',
-    })
-    const container = renderSolid(() => <SubagentCall call={call} core={null} />)
-    const body = await open(container)
-    expect(body).not.toContain('Task')
-    expect(body).not.toContain('Message')
+it.each([
+  [
+    'answered',
+    {
+      status: 'done',
+      output: 'Returned model: openai/gpt-6\n## Result\n- **71** files',
+      details: { conversationId: 34, outcome: 'answered' },
+    },
+    'done',
+    'Result 71 files',
+  ],
+  [
+    'unanswered',
+    {
+      status: 'done',
+      output: 'Subagent 34 ended its turn without an answer.',
+      details: { conversationId: 34, outcome: 'unanswered' },
+    },
+    'failed',
+    'Subagent 34 ended its turn without an answer.',
+  ],
+  [
+    'refused',
+    { status: 'error', output: 'Unknown agent "scoot".' },
+    'failed',
+    'Unknown agent "scoot".',
+  ],
+] as const)(
+  'sums up a finished foreground start (%s) with its outcome',
+  (_case, call, status, outcome) => {
+    const container = renderSolid(() => (
+      <SubagentCall
+        call={subagentCall({
+          args: { agent: 'scout', task: 'Count the files' },
+          startedAt: 1000,
+          endedAt: 4500,
+          ...(call as Partial<ToolCallView>),
+        })}
+        core={null}
+      />
+    ))
+    expect(container.querySelector('[data-subagent-outcome]')?.textContent).toBe(outcome)
+    expect(container.textContent).toContain(status)
+    expect(container.textContent).toContain('3.5s')
+    expect(container.textContent).not.toContain('Count the files')
   },
 )

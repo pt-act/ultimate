@@ -41,14 +41,13 @@ export type Landed = {
   base: TargetTipBeforeLanding
   commits: string[]
   paths: string[]
-  flaky: string[]
   refs?: StaleReferenceWarning[]
   weight?: Weight
 }
 export type Weight = { added: number; removed: number; tokens: number }
 export type LanderCheck = {
   command: CheckCommand
-  result: 'passed' | 'failed' | 'flaky'
+  result: 'passed' | 'failed'
   summary?: LastOutputLine
 }
 export type LanderStep = {
@@ -64,7 +63,6 @@ export type LanderOutcome = {
   base?: TargetTipBeforeLanding
   commits?: string[]
   paths?: string[]
-  flaky?: string[]
   refs?: StaleReferenceWarning[]
   weight?: Weight
   pushed?: PushedRemoteBranch
@@ -113,20 +111,6 @@ export type WorkspaceInfo = Workspace & {
   sourceTip: string | null
   currentBranch: string | null
   sourceBranch: string | null
-}
-export type WorkspaceStats = Record<Workspace['state'], number> & {
-  total: number
-  landed: number
-  ahead: number
-  fresh: number
-  dirty: number
-}
-type AllocatedBytes = number
-type BtrfsBytesCountingSharedOnce = number
-export type WorkspaceDisk = {
-  bytes: AllocatedBytes | null
-  real: BtrfsBytesCountingSharedOnce | null
-  at: UnixMilliseconds
 }
 export type LandResult = {
   text: string

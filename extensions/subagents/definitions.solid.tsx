@@ -17,7 +17,6 @@ import {
   errorMessage,
   events,
   keepLast,
-  openPanel,
   shortenPath,
   ROOT,
   useAction,
@@ -30,13 +29,8 @@ import {
   writingAs,
 } from '@/sdk/solid'
 import { DEFAULT_FAMILY } from '../../lib/families.shared.ts'
-import {
-  agentsPanel,
-  FamilyLabel,
-  ModelSelect,
-  refreshFamilies,
-  useFamilies,
-} from '../models/ui.solid.tsx'
+import { FamilyLabel, ModelSelect, refreshFamilies, useFamilies } from '../models/ui.solid.tsx'
+import { openSettings } from '../settings/ui.solid.tsx'
 import {
   Field,
   inputClass,
@@ -95,7 +89,6 @@ interface Draft {
   preservedDenyTools: string[]
   skills: string[] | null
   resident: boolean
-  chapters: NonNullable<DefinitionFields['chapters']>
   isolate: 'none' | 'worktree'
   fast: boolean
   summaries: boolean
@@ -111,7 +104,6 @@ const draftOf = (definition?: Shown['definition'], name = ''): Draft => ({
   preservedDenyTools: definition?.denyTools ?? [],
   skills: definition?.skills ?? null,
   resident: definition?.resident ?? false,
-  chapters: definition?.chapters ?? 'continue',
   isolate: definition?.isolate ?? 'none',
   fast: definition?.fast ?? false,
   summaries: definition?.summaries ?? true,
@@ -136,16 +128,20 @@ const frontmatterOf = (draft: Draft): DefinitionFields => {
     ...(denyTools.length ? { denyTools } : {}),
     ...(draft.skills ? { skills: [...draft.skills] } : {}),
     resident: draft.resident,
-    ...(draft.chapters === 'fresh' ? { chapters: draft.chapters } : {}),
     ...(draft.isolate === 'worktree' ? { isolate: 'worktree' } : {}),
     ...(draft.fast ? { fast: true } : {}),
     ...(draft.summaries ? {} : { summaries: false }),
   }
 }
 
+const hasProjectScope = (discovery: Discovery) =>
+  discovery.projectSetup === 'trusted' && discovery.scopes.project !== discovery.scopes.user
+
 function overlayScope(overlays: string[] | undefined, discovery: Discovery): Scope | undefined {
   if (!overlays?.length) return undefined
-  return overlays.at(-1)?.startsWith(`${discovery.scopes.project}/`) ? 'project' : 'user'
+  return hasProjectScope(discovery) && overlays.at(-1)?.startsWith(`${discovery.scopes.project}/`)
+    ? 'project'
+    : 'user'
 }
 
 export async function moveDefinition(name: string, family: string, discovery: Discovery) {
@@ -154,11 +150,7 @@ export async function moveDefinition(name: string, family: string, discovery: Di
   if (!shown.definition) throw new Error(`${name} fails to parse: open it to fix it`)
   const scope =
     overlayScope(shown.definition.overlays, discovery) ??
-    (shown.source === 'builtin'
-      ? discovery.projectSetup === 'trusted'
-        ? 'project'
-        : 'user'
-      : shown.source)
+    (shown.source === 'builtin' ? (hasProjectScope(discovery) ? 'project' : 'user') : shown.source)
   const draft = { ...draftOf(shown.definition), family, model: null }
   await writingAs(writer, () =>
     api.action(SaveDefinitionAction, {
@@ -270,8 +262,7 @@ function DefinitionForm(props: {
     untrack(
       () =>
         overlayScope(overlays(), props.discovery) ??
-        (source() === 'user' ||
-        (source() !== 'project' && props.discovery.projectSetup !== 'trusted')
+        (source() === 'user' || (source() !== 'project' && !hasProjectScope(props.discovery))
           ? 'user'
           : 'project'),
     ),
@@ -394,7 +385,7 @@ function DefinitionForm(props: {
             onClick={() => {
               setCreating(true)
               set({ name: `${name()}-copy` })
-              if (props.discovery.projectSetup !== 'trusted') setScope('user')
+              if (!hasProjectScope(props.discovery)) setScope('user')
             }}
             size="sm"
             title="Start a new definition from this one"
@@ -465,8 +456,8 @@ function DefinitionForm(props: {
                 when={pinning()}
                 fallback={
                   <>
-                    Families and who runs on each are set in the{' '}
-                    <TextButton onClick={() => openPanel(agentsPanel)}>Agents panel</TextButton>.{' '}
+                    Families and who runs on each are set in{' '}
+                    <TextButton onClick={() => openSettings('agents')}>Settings</TextButton>.{' '}
                     <TextButton onClick={() => setPinning(true)}>Pin a model</TextButton> instead.
                   </>
                 }
@@ -529,23 +520,10 @@ function DefinitionForm(props: {
           <ToggleField
             label="Standing agent"
             text="Available by name"
-            hint="One conversation per chapter, addressed by @name. Its isolate setting is ignored."
+            hint="One conversation, addressed by @name. Its isolate setting is ignored."
             value={draft.resident}
             onChange={(resident) => set({ resident })}
           />
-          <Show when={draft.resident}>
-            <Field label="New chapter">
-              <Segmented
-                label="New chapter"
-                onChange={(chapters) => set({ chapters })}
-                options={[
-                  { value: 'continue', label: 'Continue with a recap' },
-                  { value: 'fresh', label: 'Start fresh' },
-                ]}
-                value={draft.chapters}
-              />
-            </Field>
-          </Show>
           <ToggleField
             label="Automatic summaries"
             text="Title and reply activity"
@@ -609,11 +587,13 @@ function DefinitionForm(props: {
             options={[
               {
                 value: 'project',
-                disabled: props.discovery.projectSetup !== 'trusted',
+                disabled: !hasProjectScope(props.discovery),
                 title:
-                  props.discovery.projectSetup === 'trusted'
-                    ? "This project's .ultimate/agents, shared with its team"
-                    : "Choose this project's local setup first (Extensions panel)",
+                  props.discovery.projectSetup !== 'trusted'
+                    ? "Choose this project's local setup first (Extensions panel)"
+                    : props.discovery.scopes.project === props.discovery.scopes.user
+                      ? "This project's .ultimate/agents is ~/.ultimate/agents"
+                      : "This project's .ultimate/agents, shared with its team",
               },
               { value: 'user', title: 'Your ~/.ultimate/agents, in every project' },
             ]}
