@@ -127,23 +127,28 @@ it.concurrent('persists channel switches, guards migrations pre-switch, hands gu
   // Prepare an upstream working clone to push tagged releases + migration guide.
   const pusher = join(home, 'pusher')
   await git(home, 'clone', '-q', upstream, pusher)
-  await git(pusher, 'tag', 'v2026.12.0')
-  await git(pusher, 'push', '-q', 'origin', 'v2026.12.0')
+  const pkg = await readFile(join(pusher, 'package.json'), 'utf8')
+  const version = (JSON.parse(pkg) as { version: string }).version
+  // A CalVer bump of the patch within the current month: YYYY.M.PATCH+1.
+  const nextVersion = version.replace(/\d+$/, (patch) => `${Number(patch) + 1}`)
+  const nextTag = `v${nextVersion}`
+  const migration = `migrations/${nextVersion}-breaking.md`
+  await git(pusher, 'tag', `v${version}`)
+  await git(pusher, 'push', '-q', 'origin', `v${version}`)
   await mkdir(join(pusher, 'migrations'), { recursive: true })
   await writeFile(
-    join(pusher, 'migrations/2026.12.1-breaking.md'),
-    '# 2026.12.1 Breaking Change\nBack up settings before switching.\n',
+    join(pusher, migration),
+    `# ${nextVersion} Breaking Change\nBack up settings before switching.\n`,
   )
-  const pkg = await readFile(join(pusher, 'package.json'), 'utf8')
   await writeFile(
     join(pusher, 'package.json'),
-    pkg.replace('"version": "2026.12.0"', '"version": "2026.12.1"'),
+    pkg.replace(`"version": "${version}"`, `"version": "${nextVersion}"`),
   )
   await git(pusher, 'add', '-A')
-  await commit(pusher, '-m', 'release 2026.12.1 with migration')
+  await commit(pusher, '-m', `release ${nextVersion} with migration`)
   const vNext = await git(pusher, 'rev-parse', 'HEAD')
-  await git(pusher, 'tag', '-a', 'v2026.12.1', '-m', 'Release 2026.12.1')
-  await git(pusher, 'push', '-q', 'origin', 'main', 'v2026.12.1')
+  await git(pusher, 'tag', '-a', nextTag, '-m', `Release ${nextVersion}`)
+  await git(pusher, 'push', '-q', 'origin', 'main', nextTag)
 
   const project = join(home, 'project')
   await mkdir(project)
@@ -153,19 +158,19 @@ it.concurrent('persists channel switches, guards migrations pre-switch, hands gu
   const refusedBeforeCheck = await post(server, '/api/extensions/update/actions/update', {})
   expect(refusedBeforeCheck.status).toBe(200)
   expect(refusedBeforeCheck.data.result).toMatchObject({ ok: false })
-  expect(refusedBeforeCheck.data.result.refused).toContain('migrations/2026.12.1-breaking.md')
+  expect(refusedBeforeCheck.data.result.refused).toContain(migration)
   expect(refusedBeforeCheck.data.result.refused).toContain('allowMigration: true')
   expect(await git(root, 'rev-parse', 'HEAD')).toBe(baseHead)
 
-  // State now reflects stable channel + v2026.12.1 + migration guide.
+  // State now reflects stable channel + the pushed release + migration guide.
   const state = await post(server, '/api/extensions/update/actions/state', {})
   expect(state.data.result).toMatchObject({
     channel: 'stable',
-    version: '2026.12.0',
-    targetVersion: '2026.12.1',
-    targetTag: 'v2026.12.1',
+    version,
+    targetVersion: nextVersion,
+    targetTag: nextTag,
     behind: 1,
-    migrations: ['migrations/2026.12.1-breaking.md'],
+    migrations: [migration],
   })
 
   // Upgrade hands the guide pre-switch to @ultimate (even when projectRoot !== ultimateRoot) and deduplicates clicks.
@@ -182,7 +187,7 @@ it.concurrent('persists channel switches, guards migrations pre-switch, hands gu
   expect(messages).toContain('allowMigration: true')
   expect(await git(root, 'rev-parse', 'HEAD')).toBe(baseHead)
 
-  // Applying with allowMigration: true fast-forwards cleanly to v2026.12.1 on main.
+  // Applying with allowMigration: true fast-forwards cleanly to the release tag on main.
   const applied = await post(server, '/api/extensions/update/actions/update', {
     args: { allowMigration: true },
   })
