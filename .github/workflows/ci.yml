@@ -32,7 +32,7 @@ jobs:
       # `vite.config.ts` runs 8 workers, which suits a development machine. The server-heavy suites start real
       # servers and streams, so oversubscribing a 2-core runner pushes their slowest cases past the 30 s limit;
       # two workers keeps them inside it.
-      - run: pnpm test -- --maxWorkers=2
+      - run: pnpm test --maxWorkers=2
 
   e2e:
     name: End to end
