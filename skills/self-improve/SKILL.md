@@ -11,14 +11,17 @@ and approved proposals become their own branches or `remember` calls.
 ## Since when
 
 Find the newest earlier conversation titled "Self-improvement" in codemode `ultimate.conversations()`, other than
-yours; read from its start. Without one, read the last 14 days.
+yours; read from its start. Without one (pruned, or the last pass ran in another project), the newest commit touching
+`skills/self-improve/` or `agents/ultimate.md` (`git log -1 --format=%cs -- skills/self-improve agents/ultimate.md`)
+is the boundary instead of the last 14 days.
 
 ## What to read, cheapest first
 
 - @ultimate's handoff in your prompt: start from it.
 - `memory` (the index, then the memories the findings touch).
 - `ultimate.conversations()` in that window: titles, owners, concluded or not. Open single conversations with
-  `ultimate.entries(id)` only where something points at them.
+  `ultimate.entries(id)` only where something points at them; it returns at most 1000 rows per call and pages with
+  `{ before: id }`.
 - `ultimate.search()` for the user's corrections ("no,", "I said", "again", "why did"), `watchdog.failure` cards,
   failed or rejected landings, and repeated nudges.
 - `git log` on the project's target branch for reverts and fix-ups of recent landings.

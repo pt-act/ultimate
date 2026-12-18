@@ -17,7 +17,7 @@
         "timeout": 600
       },
       {
-        "command": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm test -- --maxWorkers=3",
+        "command": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm test --maxWorkers=2",
         "timeout": 2400
       }
     ],
