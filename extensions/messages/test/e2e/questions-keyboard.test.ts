@@ -132,10 +132,13 @@ it('answers a decisions card with letters, arrows and Enter', async () => {
   // Send becomes Undo and fills over the undo window by itself, without a @starting-style transition; the picks stay.
   const undo = card.getByRole('button', { name: 'Undo' })
   const fill = undo.locator('[data-fill]')
-  await page.waitForTimeout(500)
-  const width = await fill.evaluate((node) => node.getBoundingClientRect().width)
   const full = await undo.evaluate((node) => node.getBoundingClientRect().width)
-  expect(width).toBeGreaterThan(0)
+  // A busy runner can render Undo after a fixed wait has already expired, when the fill is still at scaleX(0).
+  let width = 0
+  await until(async () => {
+    width = await fill.evaluate((node) => node.getBoundingClientRect().width)
+    return width > 0
+  })
   expect(width).toBeLessThan(full * 0.8)
   expect(await selected.count()).toBe(3)
   // Undo keeps the picks and the note; sending again opens a new window.
