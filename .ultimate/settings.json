@@ -8,7 +8,7 @@
     }
   },
   "tester": {
-    "select": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && node scripts/test.ts affected --list --json"
+    "select": "source ~/.nvm/nvm.sh && nvm use 26.13.0 >/dev/null && corepack pnpm --silent test:affected --list --json"
   },
   "lander": {
     "checks": [

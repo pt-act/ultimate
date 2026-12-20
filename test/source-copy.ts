@@ -49,11 +49,10 @@ async function withoutModelFamilies(root: string) {
 
 /** Copy this checkout without Git into the empty folder `root`, linking its installed packages, for a server to run from. */
 export async function copySource(root: string) {
-  await cp(resolve('.'), root, {
-    recursive: true,
-    filter: (path) =>
-      !['.git', 'node_modules'].includes(path.slice(resolve('.').length + 1).split('/')[0]),
-  })
+  await mkdir(root, { recursive: true })
+  for (const name of await readdir(resolve('.')))
+    if (!['.git', 'node_modules'].includes(name))
+      await cp(resolve(name), join(root, name), { recursive: true })
   await linkDependencies(root)
   await withoutModelFamilies(root)
   const config = join(root, 'vite.config.ts')
