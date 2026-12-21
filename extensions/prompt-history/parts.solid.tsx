@@ -23,7 +23,7 @@ export function Highlight(props: { text: string; query: string }) {
 
 export function Hints(props: { keys: [string, string][] }) {
   return (
-    <span class="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground/70 pointer-coarse:hidden">
+    <span class="flex shrink-0 items-center gap-2 text-[0.6875rem] text-muted-foreground pointer-coarse:hidden">
       <For each={props.keys}>
         {(pair) => (
           <span class="inline-flex items-center gap-1">

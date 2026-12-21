@@ -137,7 +137,7 @@ export function PromptHistory() {
         >
           <CommandInput
             aria-label="Search past prompts"
-            class="text-[13px]"
+            class="text-[0.8125rem]"
             placeholder="Search past prompts…"
           />
           <div class="flex max-h-[min(26rem,56vh)] min-h-56">
@@ -145,7 +145,7 @@ export function PromptHistory() {
               <Show
                 when={matches().length > 0}
                 fallback={
-                  <p class="px-4 py-6 text-center text-[12px] text-muted-foreground">
+                  <p class="px-4 py-6 text-center text-[0.75rem] text-muted-foreground">
                     {history().length
                       ? `No past prompt has “${query().trim()}”.`
                       : 'Prompts you send show up here.'}
@@ -158,14 +158,14 @@ export function PromptHistory() {
                       <For each={group()} keyed={keyOf}>
                         {(prompt) => (
                           <CommandItem
-                            class="text-[12.5px]"
+                            class="text-[0.7813rem]"
                             label={prompt().text}
                             value={keyOf(prompt())}
                           >
                             <span class="min-w-0 flex-1 truncate">
                               <Highlight query={query()} text={prompt().text.slice(0, ROW_CHARS)} />
                             </span>
-                            <span class="w-8 shrink-0 text-right text-[11px] text-muted-foreground/70 tabular-nums">
+                            <span class="w-8 shrink-0 text-right text-[0.6875rem] text-muted-foreground tabular-nums">
                               {formatAgo(prompt().at)}
                             </span>
                           </CommandItem>
@@ -182,18 +182,18 @@ export function PromptHistory() {
                   aria-label="Prompt preview"
                   class="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto p-4"
                 >
-                  <div class="flex items-baseline justify-between gap-3 text-[11px] text-muted-foreground">
+                  <div class="flex items-baseline justify-between gap-3 text-[0.6875rem] text-muted-foreground">
                     <span class="min-w-0 truncate font-medium">{titleOf(prompt())}</span>
                     <span class="shrink-0 tabular-nums">
                       {dayLabel(prompt().at)} {formatTime(prompt().at)}
                     </span>
                   </div>
-                  <p class="font-sans text-[13.5px] leading-relaxed break-words whitespace-pre-wrap text-foreground">
+                  <p class="font-sans text-[0.8438rem] leading-relaxed break-words whitespace-pre-wrap text-foreground">
                     <Highlight query={query()} text={prompt().text} />
                   </p>
                   <div class="mt-auto flex justify-end gap-2 pt-2">
                     <Button
-                      class="font-mono text-[11.5px] font-normal text-muted-foreground"
+                      class="font-mono text-[0.7188rem] font-normal text-muted-foreground"
                       onClick={() => remove(prompt())}
                       onMouseDown={(event: MouseEvent) => event.preventDefault()}
                       size="xs"
@@ -202,7 +202,7 @@ export function PromptHistory() {
                       Delete
                     </Button>
                     <Button
-                      class="font-mono text-[11.5px] font-normal"
+                      class="font-mono text-[0.7188rem] font-normal"
                       onClick={() => choose(prompt())}
                       size="xs"
                       variant="outline"
@@ -214,7 +214,7 @@ export function PromptHistory() {
               )}
             </Show>
           </div>
-          <div class="flex items-center justify-between gap-3 border-t border-border/60 px-3 py-1.5 text-[11px] text-muted-foreground/70">
+          <div class="flex items-center justify-between gap-3 border-t border-border/60 px-3 py-1.5 text-[0.6875rem] text-muted-foreground">
             <span>
               {matches().length} {matches().length === 1 ? 'prompt' : 'prompts'}
             </span>
