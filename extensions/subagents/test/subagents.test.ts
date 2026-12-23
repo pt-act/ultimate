@@ -13,6 +13,7 @@ import {
 import type { Api } from '../../../shared/extension-api.ts'
 import { awaitWithContext } from '@earendil-works/chord/context'
 import { projectSettings } from '../../../lib/project-setup.ts'
+import { writeFamilies } from '../../../lib/families-settings.ts'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
@@ -611,8 +612,15 @@ it('names the actual model when a named agent falls back to its parent', async (
   expect(result.text).toContain('running on faux/faux-1')
 })
 
-it('makes an agent on the fly from the call, read-only without a worktree, and refuses a model without a login', async () => {
+const configureFamily = (
+  f: { userHome: string; prepared: { projectRoot: string } },
+  name: string,
+  model: string,
+) => writeFamilies(f.userHome, f.prepared.projectRoot, { families: { [name]: { model } } })
+
+it('makes an agent on the fly from the call, read-only without a worktree, and refuses a family without a login', async () => {
   const f = await fixture()
+  await configureFamily(f, 'local', 'faux/faux-1')
   const noLogin = await call(f.opened, {
     action: 'start',
     label: 'dead-code scan',
@@ -625,7 +633,7 @@ it('makes an agent on the fly from the call, read-only without a worktree, and r
   await call(f.opened, {
     action: 'start',
     label: 'dead-code scan',
-    model: 'faux/faux-1',
+    family: 'local',
     thinking: 'low',
     tools: ['read', 'bash'],
     instructions: 'List unused exports.',
@@ -648,13 +656,29 @@ it('makes an agent on the fly from the call, read-only without a worktree, and r
   })
 })
 
-// Six subagent starts in a folder that is not a git repository hit a raw git error (#571826).
-it('refuses an isolated start outside a git repository, naming the fix', async () => {
+it('refuses a start with model:, naming family:', async () => {
   const f = await fixture()
   const refused = await call(f.opened, {
     action: 'start',
     label: 'builder',
     model: 'faux/faux-1',
+    tools: ['read', 'edit'],
+    instructions: 'Build it.',
+    task: 'Build',
+  })
+  expect(refused.text).toContain('family:')
+  expect(refused.text).toContain('not model:')
+  expect(await children(f.opened)).toHaveLength(0)
+})
+
+// Six subagent starts in a folder that is not a git repository hit a raw git error (#571826).
+it('refuses an isolated start outside a git repository, naming the fix', async () => {
+  const f = await fixture()
+  await configureFamily(f, 'local', 'faux/faux-1')
+  const refused = await call(f.opened, {
+    action: 'start',
+    label: 'builder',
+    family: 'local',
     tools: ['read', 'edit'],
     instructions: 'Build it.',
     task: 'Build',

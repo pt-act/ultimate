@@ -41,3 +41,7 @@ For a new experience, show the shape before the engine: the first preview card i
 Before a cutover that removes or narrows a contract, inventory and migrate its configured callers in every project on this machine first.
 
 Core bugs reported from the fleet (relayed by another project) need a repro that fails every time and the user's own explicit yes before merging; a hands-off goal's delegated approval doesn't cover them.
+
+## Producer rounds (GLM via kiro-cli)
+
+Implementation rounds can be delegated to GLM-5 through headless kiro-cli with the wrapper `~/.ultimate/bin/kiro-producer`, run with `--dir` (worktree), `--brief` (file) and optionally `--resume` (session id). The brief is a file naming the scope, acceptance criteria and what to report. The wrapper runs `kiro-cli chat` headless on model `glm-5` with the trust flags and `stream-json`, logs under `~/.ultimate/kiro-producer-logs/`, and prints the session id, model, status, tools, credits and final text. Run it in the background and read its log. The producer has kiro-cli's own shell and file tools only, no Ultimate tools, and must not commit, push or submit; you commit, verify, review with the reviewer on DeepSeek, ask the user and land as usual.

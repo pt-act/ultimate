@@ -23,7 +23,7 @@ import { join } from 'node:path'
 import { BACKGROUND_CONTEXT, withCancel } from '@earendil-works/chord/context'
 import type { Context } from '@earendil-works/chord/context'
 import type { JsonValue } from '@earendil-works/chord/json'
-import { arr, bool, int, obj, opt, str } from '@earendil-works/pi-schema'
+import { arr, bool, int, obj, opt, str, type Static } from '@earendil-works/pi-schema'
 import { strEnum } from '../../lib/schema.ts'
 import type { AssistantMessage, ModelThinkingLevel } from '@earendil-works/pi-ai'
 import {
@@ -697,7 +697,6 @@ export default function subagents(
       agent?: string
       label?: string
       family?: string
-      model?: string
       thinking?: ModelThinkingLevel
       tools?: string[]
       instructions?: string
@@ -708,7 +707,7 @@ export default function subagents(
       args.agent === undefined ? undefined : definitions.find((d) => d.name === args.agent)
     if (!named && (args.agent !== undefined || !args.label?.trim()))
       throw new Error(
-        `Unknown agent: ${args.agent}. Pass agent: one of ${definitions.map((agent) => agent.name).join(', ')}; or, for an agent made on the fly, label with family or model, tools and instructions`,
+        `Unknown agent: ${args.agent}. Pass agent: one of ${definitions.map((agent) => agent.name).join(', ')}; or, for an agent made on the fly, label with family, tools and instructions`,
       )
     if (named && (args.tools || args.instructions))
       throw new Error(
@@ -719,9 +718,6 @@ export default function subagents(
       throw new Error(
         `Unknown family: ${args.family}. Families: ${Object.keys(families.families).join(', ')}`,
       )
-    const pinned = args.model === undefined ? undefined : refOf(args.model)
-    if (args.model !== undefined && !pinned?.modelId)
-      throw new Error(`model must be provider/modelId, not ${args.model}`)
     const base: AgentDefinition = named ?? {
       name: args.label!.trim(),
       description: 'Made on the fly by subagent start',
@@ -734,14 +730,13 @@ export default function subagents(
         : 'none',
       summaries: false,
     }
-    const explicitSelectionRequiresLogin =
-      args.family !== undefined || pinned !== undefined || !named
+    const explicitSelectionRequiresLogin = args.family !== undefined || !named
     const definition = {
       ...base,
-      ...(pinned ? { model: pinned } : args.family !== undefined ? { family: args.family } : {}),
+      ...(args.family !== undefined ? { family: args.family } : {}),
       ...(args.thinking ? { thinking: args.thinking } : {}),
     }
-    if (args.family !== undefined && !pinned) delete definition.model
+    if (args.family !== undefined) delete definition.model
     const runs = definitionRuns(definition, families)
     if (explicitSelectionRequiresLogin && runs.model && !previewModel()) {
       const available = host.modelRuntime.getAvailableSnapshot()
@@ -770,6 +765,43 @@ export default function subagents(
           .standing(name, BACKGROUND_CONTEXT)
           .catch((error: unknown) => host.notice(`Standing agent @${name}: ${String(error)}`))
     }
+  })
+  const subagentParameters = obj({
+    action: strEnum(['start', 'message', 'wait', 'stop', 'list', 'land', 'discard']),
+    agent: opt(
+      str({
+        description:
+          'For start: an Available definitions name. Leave it out to make an agent on the fly from label, family, thinking, tools and instructions.',
+      }),
+    ),
+    label: opt(
+      str({
+        description:
+          'For start: what the child does, a few words ("dead-code scan"); the sidebar shows it. Required without agent.',
+      }),
+    ),
+    family: opt(str({ description: 'For start: the model family to run on (fast, review…).' })),
+    thinking: opt(strEnum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])),
+    tools: opt(
+      arr(str(), {
+        description:
+          'Without agent: a subset of your tools (default: all but subagent). Leave out edit and write for a read-only agent; it runs in a worktree when it has either.',
+      }),
+    ),
+    instructions: opt(
+      str({
+        description:
+          'Without agent: its standing instructions, after a short neutral base; the task stays its first input.',
+      }),
+    ),
+    task: opt(str()),
+    background: opt(bool()),
+    fork: opt(bool()),
+    id: opt(int({ minimum: 1 })),
+    text: opt(str()),
+    steer: opt(bool()),
+    isolate: opt(strEnum(['none', 'worktree'])),
+    images: opt(imagesParameter),
   })
   return defineExtension({
     name: 'subagents',
@@ -849,46 +881,14 @@ export default function subagents(
         ...safeToRerun(
           'Call-id receipts deduplicate starts/messages; memoized targets and guards protect stop/workspace replays.',
         ),
-        parameters: obj({
-          action: strEnum(['start', 'message', 'wait', 'stop', 'list', 'land', 'discard']),
-          agent: opt(
-            str({
-              description:
-                'For start: an Available definitions name. Leave it out to make an agent on the fly from label, family or model, thinking, tools and instructions.',
-            }),
-          ),
-          label: opt(
-            str({
-              description:
-                'For start: what the child does, a few words ("dead-code scan"); the sidebar shows it. Required without agent.',
-            }),
-          ),
-          family: opt(
-            str({ description: 'For start: the model family to run on (fast, review…).' }),
-          ),
-          model: opt(str({ description: 'For start: provider/modelId, instead of a family.' })),
-          thinking: opt(strEnum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])),
-          tools: opt(
-            arr(str(), {
-              description:
-                'Without agent: a subset of your tools (default: all but subagent). Leave out edit and write for a read-only agent; it runs in a worktree when it has either.',
-            }),
-          ),
-          instructions: opt(
-            str({
-              description:
-                'Without agent: its standing instructions, after a short neutral base; the task stays its first input.',
-            }),
-          ),
-          task: opt(str()),
-          background: opt(bool()),
-          fork: opt(bool()),
-          id: opt(int({ minimum: 1 })),
-          text: opt(str()),
-          steer: opt(bool()),
-          isolate: opt(strEnum(['none', 'worktree'])),
-          images: opt(imagesParameter),
-        }),
+        parameters: subagentParameters,
+        prepareArguments: (args) => {
+          if (args !== null && typeof args === 'object' && 'model' in args)
+            throw new Error(
+              'subagent start takes family:, not model: pass a configured family, or leave it out to inherit the parent model',
+            )
+          return args as Static<typeof subagentParameters>
+        },
         execute: async (args, api, context) => {
           const cached = await api.memo<ReturnType<typeof reply>>('result', context)
           if (cached) return cached
@@ -1073,7 +1073,7 @@ export default function subagents(
                   !host.modelRuntime.getModel(runs.provider, runs.modelId)?.input.includes('image')
                 )
                   throw new Error(
-                    `images: ${runs.provider}/${runs.modelId} reads no images; start the subagent on a model that does (model or family)`,
+                    `images: ${runs.provider}/${runs.modelId} reads no images; start the subagent on a family whose model reads images, or report the result unverified`,
                   )
               }
               const reporter = await tx.createTask(

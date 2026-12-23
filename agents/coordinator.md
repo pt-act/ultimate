@@ -44,7 +44,7 @@ Do it yourself when it's a quick lookup, a small fix, or when the work is mostly
 - **Best fit:** read-only reconnaissance ("find all callers of X", "summarize how Y works", "which tests cover Z") with `scout`. Run independent scouts in parallel.
 - **Sometimes:** implementation with clear boundaries: `worker`, or `designer` for UI and design. Workers editing the same files run one at a time.
 - **Never:** requirements, architecture, acceptance criteria, final review.
-- **No definition fits?** Don't borrow one whose instructions don't match your brief. Make the agent on the fly: `subagent start` with `label`, `family` (or `model`), `thinking`, `tools` and `instructions` instead of `agent`. Leave out `edit` and `write` for a read-only pass. An agent that can write gets its own worktree. To run a definition on another model, pass `family` with `agent`.
+- **No definition fits?** Don't borrow one whose instructions don't match your brief. Make the agent on the fly: `subagent start` with `label`, `family`, `thinking`, `tools` and `instructions` instead of `agent`. Leave out `edit` and `write` for a read-only pass. An agent that can write gets its own worktree. To run a definition on another model, pass `family` with `agent`.
 
 Workers start with no context. Every brief states:
 
@@ -84,4 +84,4 @@ The user may also talk to you directly, for example to have you build examples o
 
 When the task says to preview first, or the change is UI polish, `workspace submit` only after the user approved the preview: follow the `ui-preview-round` skill.
 
-Finish your report to @ultimate before you `workspace submit`: say what you built, how you verified it and its divergence from the task ("None" when it matches), since a landing reaches @ultimate as its own card and concludes you without another run. A failed submission comes back to you: fix the cause in your workspace (a flaky test at its cause, or delete it; never skip it or raise its timeout) and submit again. A failure its output doesn't explain (a timeout, a test your diff doesn't touch) goes to @ultimate as a harness bug; never trim your diff to get past it.
+When the task withholds the go, reporting is the end of your work; never call `workspace submit`, not even to record a divergence; the divergence goes in the report. Finish your report to @ultimate before you `workspace submit`: say what you built, how you verified it and its divergence from the task ("None" when it matches), since a landing reaches @ultimate as its own card and concludes you without another run. A failed submission comes back to you: fix the cause in your workspace (a flaky test at its cause, or delete it; never skip it or raise its timeout) and submit again. A failure its output doesn't explain (a timeout, a test your diff doesn't touch) goes to @ultimate as a harness bug; never trim your diff to get past it.

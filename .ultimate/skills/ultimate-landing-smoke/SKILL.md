@@ -17,7 +17,10 @@ read back (memory `verify-cross-project-status`): the sha, the errors, the model
    everything else reloads on its own. Check the generation went up; report a missing restart.
 3. **Health, after any restart:** the build generation went up and left no facet out, no extension has a load
    error, Claude Code is logged in with its models, and your own model in `pi.agent` is the one you expect.
-4. **Feature proof:** one read that shows the landed behaviour itself: the file on `main`, a document, an action's
+4. **CI (after a push):** check the fork's checks for the landed commit with
+   `gh api repos/pt-act/ultimate/commits/<sha>/check-runs`. A conclusion is final; an API error is not: retry it. When
+   the push produced 0 check-runs, GitHub Actions is off on the fork; ask the user to re-enable it.
+5. **Feature proof:** one read that shows the landed behaviour itself: the file on `main`, a document, an action's
    result, the served bundle, a screenshot. Never the card's word alone.
 
 ## One snippet
@@ -57,5 +60,5 @@ keep it in `jq`, out of your context.
 
 ## Report
 
-The landed sha, whether it restarted and why, the health line (`generation`, extension errors, Claude Code models,
-own model), the feature proof, and anything unverified named as such.
+The landed sha, whether it restarted and why, the CI check runs and their conclusions, the health line (`generation`,
+extension errors, Claude Code models, own model), the feature proof, and anything unverified named as such.

@@ -47,14 +47,14 @@ Children get `subagent` only when their definition lists it in `tools`; each par
 
 ### Agents made on the fly
 
-`start {label, task, family? | model?, thinking?, tools?, instructions?, isolate?}` without `agent` makes a child from
+`start {label, task, family?, thinking?, tools?, instructions?, isolate?}` without `agent` makes a child from
 the call; nothing is written to disk. It gets a short neutral base (one task, no delegating or pushing, report
 evidence) plus `instructions`; the parent's tools or the `tools` subset, never `subagent`; `family`, else the parent's
 model; no automatic summaries; and a worktree when it may `edit` or `write`. Read-only means leaving those two out;
-bash stays read-only only by instruction, as for `scout`. A family or model the call names must have a login here and
+bash stays read-only only by instruction, as for `scout`. A family the call names must have a login here and
 never falls back; the error lists the usable families.
 
-`label`, `family`, `model` and `thinking` also apply over a named `agent`, for example a worker on the review family;
+`label`, `family` and `thinking` also apply over a named `agent`, for example a worker on the review family;
 `tools` and `instructions` need `agent` left out. The root's `subagents.runs` document (`RunsDoc`, `{ [childId]:
 { model?, provider?, thinking?, agent?, adhoc? } }`) records each start's model id, provider and thinking level, and the
 named definition or whether it was made on the fly. The sidebar shows `label · model` with a wand for on-the-fly agents;

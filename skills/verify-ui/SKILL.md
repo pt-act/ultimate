@@ -69,4 +69,4 @@ Never claim a UI change works without an image of it.
    3. folding: fold and unfold tool calls and update groups.
 5. No new console errors.
 
-Say what you could not reach as unverified, with the reason.
+Say what you could not reach as unverified, with the reason. If the model reads no images, or a screenshot cannot be judged, say so as unverified with the reason; never pass a model from another provider.
