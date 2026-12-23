@@ -11,15 +11,33 @@ export function search<T extends { text: string }>(items: readonly T[], query: s
 
 export const HIGHLIGHT_MAX = 10_000
 
+function fold(text: string) {
+  const lower = text.toLowerCase()
+  if (lower.length === text.length) return { lower, start: undefined, end: undefined }
+  const start: number[] = []
+  const end: number[] = []
+  let at = 0
+  for (const char of text) {
+    const folded = char.toLowerCase()
+    for (let unit = 0; unit < folded.length; unit++) {
+      start.push(at)
+      end.push(at + char.length)
+    }
+    at += char.length
+  }
+  return { lower, start, end }
+}
+
 export function ranges(text: string, query: string, max = HIGHLIGHT_MAX): [number, number][] {
   if (text.length > max) return []
-  const lower = text.toLowerCase()
+  const words = wordsOf(query)
+  if (!words.length) return []
+  const { lower, start, end } = fold(text)
   const found: [number, number][] = []
-  for (const word of wordsOf(query)) {
-    let at = lower.indexOf(word)
-    while (at !== -1) {
-      found.push([at, at + word.length])
-      at = lower.indexOf(word, at + word.length)
+  for (const word of words) {
+    for (let at = lower.indexOf(word); at !== -1; at = lower.indexOf(word, at + word.length)) {
+      const last = at + word.length - 1
+      found.push(start && end ? [start[at], end[last]] : [at, last + 1])
     }
   }
   found.sort((a, b) => a[0] - b[0])

@@ -35,6 +35,8 @@ const boxOf = (conversation: ConversationId | undefined) =>
     : (document.querySelector<HTMLTextAreaElement>(
         `textarea[data-conversation="${conversation}"]`,
       ) ?? undefined)
+const shownBox = () =>
+  document.querySelector<HTMLTextAreaElement>('[data-ui="prompt-box"] textarea') ?? undefined
 
 export function PromptHistory() {
   const [open, setOpen] = useDialog(DIALOG)
@@ -73,17 +75,17 @@ export function PromptHistory() {
   const choose = (prompt: Prompt) => {
     const box = origin?.isConnected ? origin : undefined
     const conversation = box ? undefined : shown()
-    if (!box && conversation !== undefined) fillComposer(conversation, prompt.text)
-    returnTo = box ?? boxOf(conversation)
+    const to = box ?? boxOf(conversation) ?? shownBox()
+    if (!to && conversation === undefined) return
+    returnTo = to
     setOpen(false)
+    if (!to && conversation !== undefined) fillComposer(conversation, prompt.text)
     requestAnimationFrame(() => {
       const target = returnTo
       if (!target) return
       target.focus()
-      if (box) {
-        target.select()
-        document.execCommand('insertText', false, prompt.text)
-      } else target.setSelectionRange(target.value.length, target.value.length)
+      target.select()
+      document.execCommand('insertText', false, prompt.text)
     })
   }
 
@@ -165,7 +167,7 @@ export function PromptHistory() {
                             <span class="min-w-0 flex-1 truncate">
                               <Highlight query={query()} text={prompt().text.slice(0, ROW_CHARS)} />
                             </span>
-                            <span class="w-8 shrink-0 text-right text-[0.6875rem] text-muted-foreground tabular-nums">
+                            <span class="w-10 shrink-0 text-right text-[0.6875rem] text-muted-foreground tabular-nums">
                               {formatAgo(prompt().at)}
                             </span>
                           </CommandItem>

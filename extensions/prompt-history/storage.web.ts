@@ -59,10 +59,14 @@ export function remember(
   key: string,
   memory: readonly Prompt[],
   added: readonly Prompt[],
+  forgotten: readonly Forgotten[],
 ): Prompt[] {
   const stored = read(store, key)
   const next = fit(
-    without(merge(merge(stored ?? [], memory), added), readForgotten(store, key) ?? []),
+    without(merge(merge(stored ?? [], memory), added), [
+      ...forgotten,
+      ...(readForgotten(store, key) ?? []),
+    ]),
   )
   if (stored && !sameHistory(next, stored)) {
     try {
@@ -74,18 +78,25 @@ export function remember(
   return next
 }
 
+function keepForgotten(entries: readonly Forgotten[]): Forgotten[] {
+  const byHash = new Map<string, number>()
+  for (const { hash, at } of entries) byHash.set(hash, Math.max(byHash.get(hash) ?? at, at))
+  return [...byHash].slice(0, FORGOTTEN_LIMIT).map(([hash, at]) => ({ hash, at }))
+}
+
 export function forget(
   store: Store | undefined,
   key: string,
   memory: readonly Prompt[],
   prompt: Prompt,
+  forgotten: readonly Forgotten[],
 ): Prompt[] {
   const deletion = { hash: hashOf(prompt.text), at: prompt.at }
-  const forgotten = [deletion, ...(readForgotten(store, key) ?? [])].slice(0, FORGOTTEN_LIMIT)
+  const all = keepForgotten([deletion, ...forgotten, ...(readForgotten(store, key) ?? [])])
   try {
-    store?.setItem(forgottenKey(key), JSON.stringify(forgotten))
+    store?.setItem(forgottenKey(key), JSON.stringify(all))
   } catch (error) {
     keepLast(error)
   }
-  return remember(store, key, without(memory, [deletion]), [])
+  return remember(store, key, without(memory, [deletion]), [], all)
 }

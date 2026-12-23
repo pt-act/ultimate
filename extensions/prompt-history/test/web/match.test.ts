@@ -51,3 +51,12 @@ test('a text longer than the limit gets no highlights', () => {
   expect(ranges('abc abc', 'abc', 6)).toEqual([])
   expect(ranges('abc', 'abc', 6)).toEqual([[0, 3]])
 })
+
+test('ranges stay on the original text when lowercasing changes its length', () => {
+  expect(ranges('İstanbul', 'i')).toEqual([[0, 1]])
+  expect(ranges('İstanbul', 'stan')).toEqual([[1, 5]])
+  expect(ranges('İstanbul', 'İstanbul')).toEqual([[0, 8]])
+  // Same lowercase folding as search: 'İstanbul'.toLowerCase() is 'i̇stanbul', which has no "istanbul".
+  expect(ranges('İstanbul', 'istanbul')).toEqual([])
+  expect(search([{ text: 'İstanbul' }], 'istanbul')).toEqual([])
+})

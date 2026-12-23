@@ -32,6 +32,7 @@ export function promptOf(entry: UserEntry): Prompt | undefined {
   if (entry.kind !== 'pi.user') return undefined
   const data = record(entry.data)
   if (typeof data?.device !== 'string' || !data.device) return undefined
+  if (data.review !== undefined) return undefined
   const message = entry.model?.[0]
   const text = (typeof data.typed === 'string' ? data.typed : textOf(message?.content)).trim()
   if (!text || typeof message?.timestamp !== 'number') return undefined

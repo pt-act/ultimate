@@ -51,6 +51,12 @@ test('entries a person did not send, other kinds and empty text are skipped', ()
   expect(promptOf(typed('no time', { model: [{ role: 'user', content: 'x' }] }))).toBe(undefined)
 })
 
+test('a diff review is excluded; a thread start is the typed prompt it is', () => {
+  expect(promptOf(typed('review comment', {}, { review: { comments: [] } }))).toBe(undefined)
+  // threads/server.ts writes the thread's first pi.user entry with only the writer, like any typed prompt.
+  expect(promptOf(typed('why?'))?.text).toBe('why?')
+})
+
 test('promptsIn keeps transcript order', () => {
   const found = promptsIn([
     typed('one'),
