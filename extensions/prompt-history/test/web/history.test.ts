@@ -53,8 +53,14 @@ test('entries a person did not send, other kinds and empty text are skipped', ()
 
 test('a diff review is excluded; a thread start is the typed prompt it is', () => {
   expect(promptOf(typed('review comment', {}, { review: { comments: [] } }))).toBe(undefined)
-  // threads/server.ts writes the thread's first pi.user entry with only the writer, like any typed prompt.
-  expect(promptOf(typed('why?'))?.text).toBe('why?')
+  // threads/server.ts gives a thread's first message only the writer, like any typed prompt.
+  const threadStart: UserEntry = {
+    kind: 'pi.user',
+    conversationId: 12,
+    data: { device: 'desktop chrome on macos', zone: 'Europe/Lisbon' },
+    model: [{ role: 'user', content: 'why?', timestamp: 1796855018608 }],
+  }
+  expect(promptOf(threadStart)).toEqual({ text: 'why?', conversationId: 12, at: 1796855018608 })
 })
 
 test('promptsIn keeps transcript order', () => {

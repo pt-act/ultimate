@@ -11,7 +11,7 @@ Ctrl+R searches the prompts you sent and puts the one you pick back in the compo
   the same text again later does. Prompts longer than 10,000 characters show without highlights.
 - Enter fills the box Ctrl+R came from (the side chat's too) as typing would, so ⌘Z brings the draft back.
 - It records what a person typed and sent (steer and queue included), read from each conversation's transcript as you
-  open it, so older prompts of a conversation appear once you have opened it. Prompts sent by agents, tells and
-  automations are left out.
+  open it, so older prompts of a conversation appear once you have opened it. Prompts sent by agents, tells,
+  automations and diff review comments are left out.
 
 Tests: `pnpm test extensions/prompt-history/` (matching, history and storage; no browser needed).

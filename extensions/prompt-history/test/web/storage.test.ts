@@ -172,8 +172,12 @@ test('forget with failed storage write keeps it deleted in memory', () => {
       throw new DOMException('quota', 'QuotaExceededError')
     },
   }
-  const forgotten: Forgotten[] = [{ hash: hashOf('secret'), at: 5 }]
+  const forgotten: Forgotten[] = [{ hash: hashOf('secret'), at: 3 }]
   const next = forget(failing, KEY, [at('secret', 3), at('a', 2)], at('secret', 3), forgotten)
   expect(next).toEqual([at('a', 2)])
-  expect(remember(failing, KEY, next, [at('secret', 5)], forgotten)).toEqual([at('a', 2)])
+  expect(remember(failing, KEY, next, [at('secret', 3)], forgotten)).toEqual([at('a', 2)])
+  expect(remember(failing, KEY, next, [at('secret', 5)], forgotten)).toEqual([
+    at('secret', 5),
+    at('a', 2),
+  ])
 })
