@@ -6,5 +6,4 @@
 .ultimate/extensions
 .ultimate/extensions/
 docs/agents.md
-lib/chapters.ts
 .ultimate/agents/reviewer.md
