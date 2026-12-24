@@ -7,6 +7,7 @@ import type { HostOptions, OpenHost, PreparedHost } from '../server/harness.ts'
 import { RESTART_ABORTED, SWAP_IN_PROGRESS } from '../server/drain.ts'
 import type { DrainingInfo } from '../shared/protocol.ts'
 import { attach, fauxServer, held, post, temp, until } from './helpers.ts'
+import { setAutomaticSummaries } from '../extensions/conversations/summary.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -279,6 +280,7 @@ it('streams restart progress and approves both HTTP callers when Force skips the
     status: 400,
     data: { error: 'Expected boolean force' },
   })
+  await server.harness.commit((tx) => setAutomaticSummaries(tx, server.root.id, false), context)
   await server.root.submit({ type: 'input', content: 'go' }, context)
   await began.promise
   const normal = post(server, '/api/restart')
