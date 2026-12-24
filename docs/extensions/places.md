@@ -120,6 +120,6 @@ relative ones; elsewhere only the list above is enforced, so keep server code to
 and `ui.solid.tsx` yourself, and nothing in `lib/` is a stable API.
 
 Agents live in the same three places
-(`agents/`); an enabled extension may also ship an `agents/` folder. Those definitions load as built-ins before
-user/project definitions and overlays, and disappear when the extension is disabled. Skills load as [Discovery and settings](../settings.md) describes, later scopes winning by name. A project's `.ultimate/settings.json` may set `defaultSurface` (see
+(`agents/`); an enabled extension may also ship an `agents/` folder and a `families.json` file. Agent definitions load as built-ins before
+user/project definitions and overlays, and disappear when the extension is disabled. `families.json` maps custom model family names to `{ model?, thinking?, color?, fast? }` (for example `{ "local": { "model": "ollama/qwen3", "thinking": "high", "color": "teal" } }`): it cannot override built-in family names (`default`, `review`, `fast`, `tiny`, `design`) or set feature assignments, layers above built-ins and below user settings, project settings and saved families, and disappears when the extension is disabled. Skills load as [Discovery and settings](../settings.md) describes, later scopes winning by name. A project's `.ultimate/settings.json` may set `defaultSurface` (see
 [Surfaces](surfaces.md)).
