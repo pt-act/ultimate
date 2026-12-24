@@ -327,7 +327,7 @@ it('shows extension attribution, hides Remove and offers Reset only when an exte
 
   await act('Edit tuned model family', 'setOpen', true)
   expect(panel.querySelector('[aria-label="Remove tuned family"]')).toBeNull()
-  const reset = panel.querySelector('[aria-label="Reset tuned family"]') as HTMLButtonElement | null
+  const reset = panel.querySelector<HTMLButtonElement>('[aria-label="Reset tuned family"]')
   expect(reset).not.toBeNull()
   reset!.click()
   await settle()
