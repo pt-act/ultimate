@@ -1,10 +1,10 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { fauxProvider } from '@earendil-works/pi-ai/providers/faux'
-import { expect, it } from 'vitest'
+import { beforeAll, expect, it } from 'vitest'
 import { familiesPath, projectKey } from '../../../lib/families-settings.ts'
 import type { FamiliesView } from '../refs.ts'
-import { fauxServer, post, removeTemp, temp } from '../../../test/helpers.ts'
+import { fauxServer, post, removeTemp, sourceCopy, temp } from '../../../test/helpers.ts'
 
 async function readStoredFamilies(userHome: string, projectRoot: string) {
   const raw = JSON.parse(await readFile(familiesPath(userHome), 'utf8')) as {
@@ -13,7 +13,12 @@ async function readStoredFamilies(userHome: string, projectRoot: string) {
   return raw.projects?.[projectKey(projectRoot)]?.families ?? {}
 }
 
-it('keeps untouched extension families out of model-families.json, supports reset, preserves pre-existing user families and refreshes agent definitions on edit', async () => {
+let ultimateRoot: string
+beforeAll(async () => {
+  ultimateRoot = await sourceCopy(await temp('ultimate-ext-families-source-'))
+})
+
+async function fixture() {
   const home = await temp('ultimate-ext-families-server-')
   const projectRoot = join(home, 'project')
   const extDir = join(home, '.ultimate/extensions/local-models')
@@ -38,7 +43,7 @@ it('keeps untouched extension families out of model-families.json, supports rese
     '---\nname: local-helper\ndescription: Local helper\nfamily: local\n---\nHelp locally.\n',
   )
   const server = await fauxServer({
-    ultimateRoot: resolve('.'),
+    ultimateRoot,
     projectRoot,
     userHome: home,
     home: join(home, 'state'),
@@ -70,11 +75,31 @@ it('keeps untouched extension families out of model-families.json, supports rese
       join(home, '.ultimate/settings.json'),
       JSON.stringify(disable.length ? { extensions: { disable } } : {}),
     )
+  const close = async () => {
+    await server.close()
+    await removeTemp(home)
+  }
+  return {
+    home,
+    projectRoot,
+    extDir,
+    provider,
+    extensionSpec,
+    action,
+    getFamilies,
+    save,
+    setDisabled,
+    close,
+  }
+}
+
+it('contributes an enabled trusted extension family and its agent definition', async () => {
+  const f = await fixture()
   try {
-    const initial = await getFamilies()
+    const initial = await f.getFamilies()
     expect(initial.families.find((item) => item.name === 'local')).toMatchObject({
       name: 'local',
-      ...extensionSpec,
+      ...f.extensionSpec,
       builtin: false,
       extension: 'local-models',
       defaultThinking: true,
@@ -84,110 +109,144 @@ it('keeps untouched extension families out of model-families.json, supports rese
       family: 'local',
       natural: 'local',
     })
+  } finally {
+    await f.close()
+  }
+})
 
-    // Saving an unrelated family must not copy untouched extension families into model-families.json.
-    await save((specs) => {
-      specs.fast = { ...specs.fast, model: `${provider}/base` }
+it('keeps untouched extension families out of saved families and removes them when disabled', async () => {
+  const f = await fixture()
+  try {
+    await f.save((specs) => {
+      specs.fast = { ...specs.fast, model: `${f.provider}/base` }
     })
-    expect(await readStoredFamilies(home, projectRoot)).not.toHaveProperty('local')
+    expect(await readStoredFamilies(f.home, f.projectRoot)).not.toHaveProperty('local')
+    await f.setDisabled(['local-models'])
+    expect((await f.getFamilies()).families.find((item) => item.name === 'local')).toBeUndefined()
+  } finally {
+    await f.close()
+  }
+})
 
-    // Disabling the extension removes its untouched family cleanly.
-    await setDisabled(['local-models'])
-    expect((await getFamilies()).families.find((item) => item.name === 'local')).toBeUndefined()
-
-    // Pre-existing user-saved family with the same name and fields survives after the extension is enabled and an unrelated family is saved.
-    await save((specs) => {
-      specs.local = { ...extensionSpec }
+it('preserves a pre-existing user-saved family of the same name and resets it to the extension default', async () => {
+  const f = await fixture()
+  try {
+    await f.setDisabled(['local-models'])
+    await f.save((specs) => {
+      specs.local = { ...f.extensionSpec }
     })
-    expect(await readStoredFamilies(home, projectRoot)).toHaveProperty('local')
-    await setDisabled([])
-    await save((specs) => {
-      specs.fast = { ...specs.fast, model: `${provider}/alt` }
-    })
-    expect(await readStoredFamilies(home, projectRoot)).toHaveProperty('local')
-    await setDisabled(['local-models'])
-    expect((await getFamilies()).families.find((item) => item.name === 'local')).toMatchObject(
-      extensionSpec,
-    )
-
-    // Re-enabling shows customized: true until Reset omits the override and restores extension defaults.
-    await setDisabled([])
-    expect((await getFamilies()).families.find((item) => item.name === 'local')?.customized).toBe(
+    expect(await readStoredFamilies(f.home, f.projectRoot)).toHaveProperty('local')
+    await f.setDisabled([])
+    expect((await f.getFamilies()).families.find((item) => item.name === 'local')?.customized).toBe(
       true,
     )
-    await save((specs) => {
+    await f.save((specs) => {
+      specs.fast = { ...specs.fast, model: `${f.provider}/alt` }
+    })
+    expect(await readStoredFamilies(f.home, f.projectRoot)).toHaveProperty('local')
+    await f.setDisabled(['local-models'])
+    expect((await f.getFamilies()).families.find((item) => item.name === 'local')).toMatchObject(
+      f.extensionSpec,
+    )
+    await f.setDisabled([])
+    expect((await f.getFamilies()).families.find((item) => item.name === 'local')?.customized).toBe(
+      true,
+    )
+    await f.save((specs) => {
       delete specs.local
     })
-    expect(await readStoredFamilies(home, projectRoot)).not.toHaveProperty('local')
+    expect(await readStoredFamilies(f.home, f.projectRoot)).not.toHaveProperty('local')
     expect(
-      (await getFamilies()).families.find((item) => item.name === 'local')?.customized,
+      (await f.getFamilies()).families.find((item) => item.name === 'local')?.customized,
     ).toBeUndefined()
+  } finally {
+    await f.close()
+  }
+})
 
-    // Customizing the extension family marks it customized and Reset brings back the extension's default.
-    await save((specs) => {
-      specs.local = { ...specs.local, model: `${provider}/alt`, color: 'rose' }
+it('marks a customized extension family and strips overrides edited back to its defaults', async () => {
+  const f = await fixture()
+  try {
+    await f.save((specs) => {
+      specs.local = { ...specs.local, model: `${f.provider}/alt`, color: 'rose' }
     })
-    expect((await getFamilies()).families.find((item) => item.name === 'local')).toMatchObject({
-      model: `${provider}/alt`,
+    expect((await f.getFamilies()).families.find((item) => item.name === 'local')).toMatchObject({
+      model: `${f.provider}/alt`,
       color: 'rose',
       extension: 'local-models',
       customized: true,
     })
-    await save((specs) => {
+    await f.save((specs) => {
       delete specs.local
     })
-    expect((await getFamilies()).families.find((item) => item.name === 'local')).toMatchObject({
-      ...extensionSpec,
+    expect((await f.getFamilies()).families.find((item) => item.name === 'local')).toMatchObject({
+      ...f.extensionSpec,
       extension: 'local-models',
     })
     expect(
-      (await getFamilies()).families.find((item) => item.name === 'local')?.customized,
+      (await f.getFamilies()).families.find((item) => item.name === 'local')?.customized,
     ).toBeUndefined()
-
-    // Editing a customized field back to the extension default strips the override instead of pinning it.
-    await save((specs) => {
+    await f.save((specs) => {
       specs.local = { ...specs.local, thinking: 'low' }
     })
-    expect(await readStoredFamilies(home, projectRoot)).toMatchObject({
+    expect(await readStoredFamilies(f.home, f.projectRoot)).toMatchObject({
       local: { thinking: 'low' },
     })
-    await save((specs) => {
+    await f.save((specs) => {
       specs.local = { ...specs.local, thinking: 'high' }
     })
-    expect(await readStoredFamilies(home, projectRoot)).not.toHaveProperty('local')
+    expect(await readStoredFamilies(f.home, f.projectRoot)).not.toHaveProperty('local')
+  } finally {
+    await f.close()
+  }
+})
 
-    // A pre-existing empty saved family ({}) also survives an unrelated save when an extension shares its name.
-    await setDisabled(['local-models'])
-    await save((specs) => {
+it('preserves a pre-existing empty saved family while an extension shares its name', async () => {
+  const f = await fixture()
+  try {
+    await f.setDisabled(['local-models'])
+    await f.save((specs) => {
       specs.local = {}
     })
-    expect(await readStoredFamilies(home, projectRoot)).toMatchObject({ local: {} })
-    await setDisabled([])
-    await save((specs) => {
-      specs.fast = { ...specs.fast, model: `${provider}/base` }
+    expect(await readStoredFamilies(f.home, f.projectRoot)).toMatchObject({ local: {} })
+    await f.setDisabled([])
+    await f.save((specs) => {
+      specs.fast = { ...specs.fast, model: `${f.provider}/base` }
     })
-    expect(await readStoredFamilies(home, projectRoot)).toMatchObject({ local: {} })
-    await setDisabled(['local-models'])
-    expect((await getFamilies()).families.find((item) => item.name === 'local')).toBeDefined()
-    await setDisabled([])
-    await save((specs) => {
+    expect(await readStoredFamilies(f.home, f.projectRoot)).toMatchObject({ local: {} })
+    await f.setDisabled(['local-models'])
+    expect((await f.getFamilies()).families.find((item) => item.name === 'local')).toBeDefined()
+    await f.setDisabled([])
+    await f.save((specs) => {
       delete specs.local
     })
+  } finally {
+    await f.close()
+  }
+})
 
-    // Editing families.json invalidates agentDefinitions' fileMemo cache.
-    await writeFile(
-      join(extDir, 'families.json'),
-      JSON.stringify({ local: { ...extensionSpec, model: `${provider}/alt` } }),
-    )
-    const discovery = (await action('subagents', 'definitions', null)).data.result as {
+it('invalidates agent definitions cache on families.json edit', async () => {
+  const f = await fixture()
+  try {
+    const before = (await f.action('subagents', 'definitions', null)).data.result as {
       definitions: { name: string; runs?: { family?: string; model?: { modelId: string } } }[]
     }
-    expect(discovery.definitions.find((item) => item.name === 'local-helper')?.runs).toMatchObject({
+    expect(before.definitions.find((item) => item.name === 'local-helper')?.runs).toMatchObject({
+      family: 'local',
+      model: { modelId: 'local' },
+    })
+    await writeFile(
+      join(f.extDir, 'families.json'),
+      JSON.stringify({ local: { ...f.extensionSpec, model: `${f.provider}/alt` } }),
+    )
+    const after = (await f.action('subagents', 'definitions', null)).data.result as {
+      definitions: { name: string; runs?: { family?: string; model?: { modelId: string } } }[]
+    }
+    expect(after.definitions.find((item) => item.name === 'local-helper')?.runs).toMatchObject({
       family: 'local',
       model: { modelId: 'alt' },
     })
   } finally {
-    await server.close()
-    await removeTemp(home)
+    await f.close()
   }
 })
