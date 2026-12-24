@@ -5,9 +5,20 @@ import { describe, expect, it } from 'vitest'
 import { attach as attachStream, post, until } from '../helpers.ts'
 import { attach, fixture, transcript } from './supervisor-helpers.ts'
 
+// The scripted model is no summary model: an unavailable summaryModel keeps automatic intent-summary tasks from racing
+// the exact drain snapshot the restart tool publishes.
+async function drainFixture() {
+  const running = await fixture()
+  await writeFile(
+    join(running.home, '.ultimate/settings.json'),
+    JSON.stringify({ summaryModel: 'unavailable/summaries' }),
+  )
+  return running
+}
+
 describe('supervisor restart drain', () => {
   it('drains a running bash tool cleanly before swapping via the restart tool and resumes without interruption', async () => {
-    const running = await fixture()
+    const running = await drainFixture()
     const stream = await attach(running.url)
     const created = await post(running.url, '/api/conversations', {})
     expect(created.status).toBe(201)
@@ -62,7 +73,7 @@ describe('supervisor restart drain', () => {
   }, 60_000)
 
   it('short-circuits an active drain when POST /api/restart receives force: true', async () => {
-    const running = await fixture()
+    const running = await drainFixture()
     const stream = await attach(running.url)
     const gate = join(running.home, 'never-released')
     expect(
