@@ -1,6 +1,9 @@
+import { readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { JsonObject } from '@earendil-works/pi-durable'
 import { discoverExtensions } from './discovery.ts'
+import { ignoring, isMissing } from './errors.shared.ts'
+import { discoveryRoots } from './project-paths.ts'
 import { mergeFamilies, parseExtensionFamilies, parseFamilies } from './families.shared.ts'
 import type { Families, FamilySpec } from './families.shared.ts'
 import { readJson, updateJson } from './json-file.ts'
@@ -41,6 +44,24 @@ export type FamilyLayers = {
   errors: string[]
 }
 
+async function anyExtensionFamilies(ultimateRoot: string, projectRoot: string, userHome: string) {
+  for (const root of discoveryRoots(ultimateRoot, projectRoot, userHome)) {
+    const dir = join(root.path, 'extensions')
+    const entries = (await readdir(dir, { withFileTypes: true }).catch(ignoring(isMissing))) ?? []
+    const found = await Promise.all(
+      entries.map(async (entry) => {
+        if (!entry.isDirectory() && !entry.isSymbolicLink()) return false
+        const info = await stat(join(dir, entry.name, EXTENSION_FAMILIES_FILE)).catch(
+          ignoring(isMissing),
+        )
+        return info?.isFile() === true
+      }),
+    )
+    if (found.some(Boolean)) return true
+  }
+  return false
+}
+
 async function readExtensionFamilies(
   ultimateRoot: string | undefined,
   projectRoot: string,
@@ -50,6 +71,13 @@ async function readExtensionFamilies(
   const families: Record<string, FamilySpec> = {}
   const owners: Record<string, string> = {}
   if (!ultimateRoot) return { layer: { families, assign: {} }, owners }
+  const hasFamilies = await anyExtensionFamilies(ultimateRoot, projectRoot, userHome).catch(
+    (error: unknown) => {
+      errors.push(`extensions: ${String(error)}`)
+      return false
+    },
+  )
+  if (!hasFamilies) return { layer: { families, assign: {} }, owners }
   const discovered = await discoverExtensions(ultimateRoot, projectRoot, userHome).catch(
     (error: unknown) => {
       errors.push(`extensions: ${String(error)}`)
