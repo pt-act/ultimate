@@ -778,7 +778,11 @@ it('keeps a pasted quote as one chip beside the typed text until it is sent', as
   expect([chips(), editor.value]).toEqual([1, 'And onions?'])
   harness.failSubmit = false
   await act([send])
-  expect(submits().at(-1)!.body).toEqual({ text: `${quote}\n\nAnd onions?`, images: [] })
+  expect(submits().at(-1)!.body).toEqual({
+    text: `${quote}\n\nAnd onions?`,
+    images: [],
+    requestId: expect.any(String),
+  })
   expect([chips(), editor.value]).toEqual([0, ''])
 })
 

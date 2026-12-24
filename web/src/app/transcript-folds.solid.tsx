@@ -113,7 +113,7 @@ function ThinkingSummary(props: { thoughts: readonly WorkThought[] }) {
                   'break-words whitespace-pre-line transition-colors duration-300',
                   thought().id === props.thoughts.at(-1)?.id
                     ? 'text-foreground/90'
-                    : 'text-muted-foreground/70',
+                    : 'text-muted-foreground',
                 )}
               >
                 <FadingWords text={thought().text} />
