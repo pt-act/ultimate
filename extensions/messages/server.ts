@@ -54,6 +54,7 @@ import type { Context } from '@earendil-works/chord/context'
 import { route, working } from './route.ts'
 import { projectsSection, remoteAction, tellTask, tell } from './remote.ts'
 import { branchTool } from './branch.ts'
+import { assertClosedCodeSpans } from './code-spans.ts'
 import { safeToRerun } from '../../lib/replay.ts'
 
 const EndRun = defineTask<null, { phase: 'end' }, { terminate: true }>({
@@ -458,6 +459,8 @@ export default function messages(host: ExtensionHost) {
             throw new Error(
               'message carries no questions: ask the user a decision with the ask tool, ask {text, questions, images?}, which is your final answer. A subagent, or an agent without ask, puts the decisions in its final answer instead.',
             )
+          if (args && typeof args === 'object' && 'text' in args && typeof args.text === 'string')
+            assertClosedCodeSpans(args.text)
           return args as never
         },
         ...safeToRerun(

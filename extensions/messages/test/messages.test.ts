@@ -2468,3 +2468,41 @@ it('names the project when another Ultimate cannot be reached, and marks the mes
   await stopped.send('project:poe2-rust', 'Hi')
   expect(await lastResult(stopped)).toContain('poe2-rust is not running on this machine')
 })
+it('refuses a message cut inside an open code span, and sends plain or balanced text', async () => {
+  const f = await fixture()
+  await f.send(String(f.recipient.id), 'Run `pnpm test', { reply: false })
+  expect(await lastResult(f)).toContain(
+    'text ends inside an open code span — looks truncated; finish it or close the span',
+  )
+  expect((await f.log())?.messages ?? []).toEqual([])
+  await f.send(String(f.recipient.id), 'No code here', { reply: false })
+  await f.send(String(f.recipient.id), 'Use `pnpm test` to run', { reply: false })
+  await until(async () => (await f.log())?.messages.length === 2)
+  expect((await f.log())!.messages.map((m) => m.text)).toEqual([
+    'No code here',
+    'Use `pnpm test` to run',
+  ])
+})
+it('refuses a branch prompt cut inside an open code span, and starts one with plain or balanced text', async () => {
+  const f = await fixture()
+  await enableBranch(f)
+  await (
+    await f.opened.root.submit(
+      {
+        type: 'input',
+        content: 'BRANCH ' + JSON.stringify({ prompt: 'Fix `pnpm test', isolated: false }),
+      },
+      context,
+    )
+  ).wait(context)
+  await f.opened.root.waitForIdle(context)
+  expect(await lastResult(f)).toContain(
+    'text ends inside an open code span — looks truncated; finish it or close the span',
+  )
+  const root = await f.opened.root.context(context)
+  expect(root.entries.filter((e) => e.kind === 'lineage.branched')).toEqual([])
+  expect((await f.log())?.messages ?? []).toEqual([])
+  await branched(f, 'Plain prompt')
+  await branched(f, 'Fix `pnpm test` now')
+  expect((await f.log())!.messages.filter((m) => m.from === 1)).toHaveLength(2)
+})

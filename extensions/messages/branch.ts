@@ -14,6 +14,7 @@ import { readFamilies } from '../../lib/families-settings.ts'
 import { LineageApi } from '../lineage/api.ts'
 import { imagesParameter, resolveImages } from '../../lib/images.ts'
 import type { ImagesRef } from '../../lib/images.ts'
+import { assertClosedCodeSpans } from './code-spans.ts'
 import { send } from './send.ts'
 import { parentOf, Started } from './addresses.ts'
 import { safeToRerun } from '../../lib/replay.ts'
@@ -35,6 +36,11 @@ export const branchTool = (host: ExtensionHost) =>
     ...safeToRerun(
       'Lineage atomically deduplicates the fork; Sent deduplicates its first message.',
     ),
+    prepareArguments(args) {
+      if (args && typeof args === 'object' && 'prompt' in args && typeof args.prompt === 'string')
+        assertClosedCodeSpans(args.prompt)
+      return args as never
+    },
     async execute(input, api, ctx) {
       const from = api.conversationId
       let id = await api.memo<number>('branch-id', ctx)
