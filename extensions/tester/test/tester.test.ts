@@ -133,6 +133,7 @@ it('refuses a test command in bash, and runs it with testReason, logging the rea
     const refused = await bash({ command: 'pnpm test extensions/x/' })
     expect(refused.isError).toBe(true)
     expect(refused.text).toContain('test { command: "pnpm test extensions/x/" }')
+    expect(refused.text).toContain('if you have it')
     expect(refused.text).toContain('testReason')
     expect(await bash({ command: 'echo pnpm test' })).toEqual({
       isError: false,
@@ -140,7 +141,9 @@ it('refuses a test command in bash, and runs it with testReason, logging the rea
     })
     const compound = await bash({ command: 'pnpm test && ls' })
     expect(compound.text).toContain('Nothing in this command ran, including any file writes in it.')
-    expect(compound.text).toContain('Run the test command alone with the `test` tool')
+    expect(compound.text).toContain(
+      'Run the test command alone with the `test` tool if you have it',
+    )
     expect(compound.text).toContain('pnpm --dir app test')
     expect(compound.text).not.toContain('test { command:')
     expect((await bash({ command: 'cd app && pnpm test' })).text).toContain(
