@@ -68,7 +68,11 @@ see [integration details](docs/worktrees.md#standing-permission-to-push-this-rep
 - Tests live with what they test: `extensions/<name>/test/` (browser ones in `test/web/`, spawned processes in
   `test/e2e/`); core and cross-extension tests in the top-level `test/`, with shared helpers in `test/helpers.ts`. Run
   them with the `test` tool: `pnpm test extensions/<name>/`, `pnpm test:e2e extensions/<name>/`, or
-  `pnpm test:affected` (`scripts/test.ts`), which the lander runs on every landing.
+  `pnpm test:affected` (`scripts/test.ts`). The lander runs `pnpm check`, then the whole fast suite
+  (`corepack pnpm test --maxWorkers=2`), not `test:affected` and no e2e; e2e runs in CI only, so a change that
+  selects e2e (a `package.json` or shared-layer change) runs the affected e2e itself before submitting. A lander
+  failure on nothing but the 30 s timeout of files the diff does not touch is not resubmitted blindly: after those
+  files pass standalone, report it with the machine load (`sysctl -n vm.loadavg`).
 - Keep `pnpm test` fast: in-process, no real-time waits, default timeouts, polling only through `until` from
   `test/helpers.ts`. Fix or delete a flaky test; never skip it or raise its timeout. Tests may break production rules
   when that makes them simpler. Load tests run only in `ultimate-eval`.
