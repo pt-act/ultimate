@@ -13,7 +13,14 @@ import {
   ROOT_CONVERSATION_ID,
 } from '@earendil-works/pi-durable'
 import { contains, git, isolatable } from '../../lib/git.ts'
-import { ignoring, isExitCode, meansNone, overshadowed, settled } from '../../lib/errors.shared.ts'
+import {
+  ignoring,
+  isExitCode,
+  isMissing,
+  meansNone,
+  overshadowed,
+  settled,
+} from '../../lib/errors.shared.ts'
 import { needsRestart as restartNeeded } from '../../lib/layers.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { ConversationsApi } from '../conversations/api.ts'
@@ -121,6 +128,15 @@ async function onDisk(path: string) {
 }
 const currentBranch = (cwd: string) =>
   git(cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD').catch(ignoring(isExitCode(1)))
+const noCheckout = (error: unknown) =>
+  isMissing(error) ||
+  (isExitCode(128)(error) &&
+    /not a git repository|gitfile does not point to a valid repository/.test(
+      (error as { stderr?: string }).stderr ?? '',
+    ))
+const checkoutBranch = (cwd: string) =>
+  git(cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD').catch(ignoring(isExitCode(1), noCheckout))
+const checkoutTip = (cwd: string) => git(cwd, 'rev-parse', 'HEAD').catch(ignoring(noCheckout))
 async function workLostWithCheckout(
   workspace: Pick<WorkspaceIndex['items'][string], 'path' | 'branch' | 'target'>,
 ): Promise<Omit<KeptWork, 'id'>> {
@@ -994,10 +1010,10 @@ export function workspaces(host: Host) {
           Number,
           () => null,
         ),
-        tip: hasCheckout ? await git(workspace.path, 'rev-parse', 'HEAD') : null,
-        sourceTip: await git(workspace.source, 'rev-parse', 'HEAD'),
-        currentBranch: hasCheckout ? ((await currentBranch(workspace.path)) ?? null) : null,
-        sourceBranch: (await currentBranch(workspace.source)) ?? null,
+        tip: hasCheckout ? ((await checkoutTip(workspace.path)) ?? null) : null,
+        sourceTip: (await checkoutTip(workspace.source)) ?? null,
+        currentBranch: hasCheckout ? ((await checkoutBranch(workspace.path)) ?? null) : null,
+        sourceBranch: (await checkoutBranch(workspace.source)) ?? null,
       }
     },
     async discard(id: ConversationId, context: Context) {

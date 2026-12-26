@@ -1,5 +1,15 @@
 import { fauxProvider } from '@earendil-works/pi-ai/providers/faux'
-import { cp, mkdir, readdir, readFile, writeFile, access, realpath, unlink } from 'node:fs/promises'
+import {
+  cp,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+  access,
+  realpath,
+  unlink,
+} from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { obj } from '@earendil-works/pi-schema'
@@ -2975,6 +2985,48 @@ it.concurrent('release never removes a registered checkout whose .git file is br
     path: workspace.path,
   })
   expect(await readFile(join(workspace.path, 'precious.txt'), 'utf8')).toBe('keep me')
+})
+it.concurrent('info reports a broken checkout as nulls instead of rejecting', async () => {
+  const f = await fixture()
+  const id = await f.create()
+  await f.service.ready(id, context)
+  const workspace = (await f.service.get(id, context))!
+  await writeFile(join(workspace.path, '.git'), 'gitdir: /nowhere\n')
+  expect(await f.service.info(id, context)).toMatchObject({
+    tip: null,
+    currentBranch: null,
+    sourceTip: await git(workspace.source, 'rev-parse', 'HEAD'),
+    sourceBranch: await git(workspace.source, 'branch', '--show-current'),
+  })
+})
+it.concurrent('info reports a vanished checkout and a non-repository source as nulls', async () => {
+  const f = await fixture()
+  const id = await f.create()
+  await f.service.ready(id, context)
+  const workspace = (await f.service.get(id, context))!
+  await rm(workspace.path, { recursive: true, force: true })
+  const foreignSource = join(f.directory, 'foreign-source')
+  await mkdir(foreignSource, { recursive: true })
+  await f.opened.harness.commit(async (tx) => {
+    ;(await tx.doc(Workspaces, ROOT_CONVERSATION_ID)).items[String(id)].source = foreignSource
+  }, context)
+  expect(await f.service.info(id, context)).toMatchObject({
+    ahead: null,
+    tip: null,
+    currentBranch: null,
+    sourceTip: null,
+    sourceBranch: null,
+  })
+})
+it.concurrent('info keeps rejecting a real checkout error', async () => {
+  const f = await fixture()
+  const id = await f.create()
+  await f.service.ready(id, context)
+  const workspace = (await f.service.get(id, context))!
+  await rm(workspace.path, { recursive: true, force: true })
+  await mkdir(workspace.path, { recursive: true })
+  await git(workspace.path, 'init', '-q', '-b', 'main')
+  await expect(f.service.info(id, context)).rejects.toThrow("ambiguous argument 'HEAD'")
 })
 it.concurrent('release leaves a folder that a failed preparation found at the path', async () => {
   const f = await fixture()
