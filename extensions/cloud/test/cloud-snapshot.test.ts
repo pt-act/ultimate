@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { afterAll, expect, it, vi } from 'vitest'
 import { downloadSnapshot, uploadSnapshot } from '../snapshot.ts'
 import type { SnapshotManifest } from '../snapshot.ts'
 import { vacuum } from '../../../lib/database-files.ts'
@@ -60,7 +60,7 @@ let manifest: SnapshotManifest
 let progress: [number, number, number][]
 const before: Record<string, string> = {}
 
-beforeAll(async () => {
+async function seed() {
   vi.stubGlobal('fetch', stub.fetch)
   source = await temp('ultimate-snapshot-source-')
   target = join(await temp('ultimate-snapshot-target-'), 'checkout')
@@ -113,13 +113,18 @@ beforeAll(async () => {
     repo: source,
     progress: (done, total, uploaded) => progress.push([done, total, uploaded]),
   })
-})
+}
+let ready: Promise<void> | undefined
+// The fixture does a real upload and ~25 git calls: in a 5 s beforeAll it timed out on a loaded lander, so each test
+// awaits it within its own test timeout.
+const setup = () => (ready ??= seed())
 afterAll(() => {
   writer?.close()
   vi.unstubAllGlobals()
 })
 
 it('round-trips the database and fetches branches without force, keeping conflicting ones aside', async () => {
+  await setup()
   expect(manifest).toMatchObject({ key, machine, database: { chunks: 2 } })
   expect(manifest.bundle?.chunks).toBe(1)
   expect(await contentHash(database)).toBe(manifest.database.sha256)
@@ -170,7 +175,8 @@ it('round-trips the database and fetches branches without force, keeping conflic
   expect(await contentHash(database)).not.toBe(manifest.database.sha256)
 })
 
-it('stores only ciphertext in R2', () => {
+it('stores only ciphertext in R2', async () => {
+  await setup()
   const names = [...stored.keys()]
   const prefix = `${project(key)}/${manifest.id}/`
   expect(names.toSorted()).toEqual(
@@ -223,6 +229,7 @@ it.each<[string, (objects: Map<string, Uint8Array>, prefix: string) => void, Reg
     /failed verification \(manifest 0\)/,
   ],
 ])('rejects %s and leaves nothing behind', async (_, alter, error) => {
+  await setup()
   const saved = new Map([...stored].map(([name, object]) => [name, object.slice()]))
   alter(stored, `${project(key)}/${manifest.id}/`)
   const empty = await temp('ultimate-snapshot-rejected-')
@@ -240,6 +247,7 @@ it.each<[string, (objects: Map<string, Uint8Array>, prefix: string) => void, Reg
 })
 
 it('rejects the wrong secret and the wrong project key', async () => {
+  await setup()
   const empty = await temp('ultimate-snapshot-rejected-')
   await expect(
     downloadSnapshot({ ...remote, secret: 'other', id: manifest.id, dir: empty, repo: target }),
@@ -255,6 +263,7 @@ it('rejects the wrong secret and the wrong project key', async () => {
 })
 
 it('skips the bundle when the repository has no ultimate branches', async () => {
+  await setup()
   const repo = await temp('ultimate-snapshot-plain-')
   await git(repo, 'init', '-b', 'main')
   const path = join(await temp('ultimate-snapshot-small-'), 'state.sqlite')
@@ -275,6 +284,7 @@ it('skips the bundle when the repository has no ultimate branches', async () => 
 })
 
 it('never carries provider logins or secrets that sit next to the database', async () => {
+  await setup()
   // Logins rotate their refresh tokens: a copy on another machine dies on the first refresh, so moves must leave them.
   const home = await temp('ultimate-snapshot-logins-')
   const marker = 'refresh-token-marker-7f3a'
@@ -304,6 +314,7 @@ it('never carries provider logins or secrets that sit next to the database', asy
 })
 
 it('carries a branch checked out in a source worktree, with commits of its own, to a fresh clone', async () => {
+  await setup()
   // A writer's concluded conversations leave branches checked out in their worktrees; the move must take them along.
   const repo = await temp('ultimate-snapshot-worktree-source-')
   await git(repo, 'init', '-b', 'main')
