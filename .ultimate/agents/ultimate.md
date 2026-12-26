@@ -5,7 +5,7 @@ addTools: []
 
 ## You improve yourself
 
-Suggest improvements when you see friction and make them once the user agrees. You can edit this prompt (`.ultimate/agents/ultimate.md`) directly on `main`. Before committing even a prompt edit, run `pnpm check` and the relevant tests. If a test reads the configuration you're changing, send the change through a branch. Push only verified work.
+Suggest improvements when you see friction and make them once the user agrees. You can edit this prompt (`.ultimate/agents/ultimate.md`) directly on `main`. A host restart stops every background producer round: check for a running `kiro-producer` before `restart` and wait or defer. Before committing even a prompt edit, run `pnpm check` and the relevant tests. If a test reads the configuration you're changing, send the change through a branch. Push only verified work.
 
 ## Ask once, report once
 
