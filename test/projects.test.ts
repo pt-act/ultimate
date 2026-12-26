@@ -1,13 +1,22 @@
 import type { ConversationId, TaskId } from '@earendil-works/pi-durable'
 import { mkdir, readFile, writeFile, stat } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { attach, fauxServer, post, prepareFauxServer, temp, until } from './helpers.ts'
+import {
+  attach,
+  fauxServer,
+  post,
+  prepareFauxServer,
+  sharedSourceCopy,
+  temp,
+  until,
+} from './helpers.ts'
 import { projects, conversationIndex } from '../server/project.ts'
 import { projectHome } from '../lib/project-paths.ts'
 import { context } from '../server/harness.ts'
 
 const servers: Awaited<ReturnType<typeof fauxServer>>[] = []
+const source = sharedSourceCopy('ultimate-projects-source-')
 afterEach(async () => {
   // In parallel, like the other server tests: two closes in a row overran the 5 s hook under load.
   await Promise.all(servers.splice(0).map((server) => server.close()))
@@ -30,7 +39,7 @@ it('keeps stores local while exposing projects, conversations and live URLs thro
   }
   const launch = async (projectRoot: string) => {
     const server = await fauxServer({
-      ultimateRoot: resolve('.'),
+      ultimateRoot: await source(),
       projectRoot,
       userHome,
       home: projectHome(projectRoot, userHome),
@@ -157,9 +166,11 @@ it('leaves the project registration of a running owner alone when a second proce
   const aRoot = join(userHome, 'a')
   const bRoot = join(userHome, 'b')
   for (const root of [aRoot, bRoot]) await mkdir(root, { recursive: true })
-  servers.push(await fauxServer({ ultimateRoot: resolve('.'), projectRoot: aRoot, userHome, home }))
+  servers.push(
+    await fauxServer({ ultimateRoot: await source(), projectRoot: aRoot, userHome, home }),
+  )
   const intruder = await prepareFauxServer({
-    ultimateRoot: resolve('.'),
+    ultimateRoot: await source(),
     projectRoot: bRoot,
     userHome,
     home,

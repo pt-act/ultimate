@@ -266,6 +266,11 @@ export async function sourceCopy(parent: string) {
   new ProjectTrustStore(join(parent, '.ultimate')).set(root, true)
   return root
 }
+/** One `sourceCopy` per test file, shared by its fixtures so they do not recopy the checkout per server. */
+export function sharedSourceCopy(prefix = 'ultimate-source-') {
+  let root: Promise<string> | undefined
+  return () => (root ??= temp(prefix).then(sourceCopy))
+}
 /**
  * Give the source copy `ultimateRoot` a built-in `branch-probe` extension whose `branch` action starts a branch through
  * the lineage service, as the `branch` tool does without its message, at `args.at` or else the source's latest entry

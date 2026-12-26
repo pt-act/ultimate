@@ -1,12 +1,14 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { fauxServer, post, temp, removeTemp } from '../../../test/helpers.ts'
+import { fauxServer, post, sharedSourceCopy, temp, removeTemp } from '../../../test/helpers.ts'
 import { context } from '../../../server/harness.ts'
 import { git } from '../../../lib/git.ts'
 import { projectDecision } from '../../../lib/project-setup.ts'
 import { updateSettings } from '../../../lib/settings.ts'
 import { ProjectTrustStore } from '@earendil-works/pi-coding-agent'
+
+const source = sharedSourceCopy('ultimate-manager-source-')
 
 async function setupFixture(decision?: boolean) {
   const home = await temp('ultimate-manager-')
@@ -45,7 +47,7 @@ async function setupFixture(decision?: boolean) {
   )
   if (decision !== undefined) new ProjectTrustStore(join(home, '.ultimate')).set(project, decision)
   const options = {
-    ultimateRoot: resolve('.'),
+    ultimateRoot: await source(),
     projectRoot: project,
     userHome: home,
     home: join(home, 'state'),
@@ -259,7 +261,7 @@ it('shares one choice between a checkout and its linked worktrees', async () => 
     new ProjectTrustStore(join(home, '.ultimate')).set(worktree, false)
     expect(projectDecision(worktree, home)).toBe(true)
     const server = await fauxServer({
-      ultimateRoot: resolve('.'),
+      ultimateRoot: await source(),
       projectRoot: worktree,
       userHome: home,
       home: join(home, 'state'),
@@ -287,7 +289,7 @@ it('boots with corrupt trust, discloses project replacements, and recovers after
   let server: Awaited<ReturnType<typeof fauxServer>> | undefined
   try {
     server = await fauxServer({
-      ultimateRoot: resolve('.'),
+      ultimateRoot: await source(),
       projectRoot: project,
       userHome: home,
       home: join(home, 'state'),

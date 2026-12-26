@@ -3,7 +3,16 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
-import { attach, eventHost, fauxServer, notices, sourceCopy, temp, until } from './helpers.ts'
+import {
+  attach,
+  eventHost,
+  fauxServer,
+  notices,
+  sharedSourceCopy,
+  sourceCopy,
+  temp,
+  until,
+} from './helpers.ts'
 import { Inbox } from '../extensions/inbox/server.ts'
 import { EventLog } from '../server/events.ts'
 import { NoticeEvent } from '../shared/events.ts'
@@ -15,6 +24,7 @@ import { createRegistry, toolRenderers } from '../web/src/sdk/registry.ts'
 
 const homes: string[] = []
 const servers: Awaited<ReturnType<typeof fauxServer>>[] = []
+const sharedRoot = sharedSourceCopy('ultimate-extension-enablement-source-')
 afterEach(async () => {
   for (const server of servers.splice(0)) await server.close()
   for (const home of homes.splice(0)) await removeTemp(home)
@@ -29,7 +39,7 @@ async function fixture(settings?: string) {
     await writeFile(join(home, '.ultimate/settings.json'), settings)
   }
   const server = await fauxServer({
-    ultimateRoot: resolve('.'),
+    ultimateRoot: await sharedRoot(),
     projectRoot,
     userHome: home,
     home: join(home, 'state'),
@@ -61,7 +71,7 @@ it('orders facets by source so a project bash tool and renderer win regardless o
     )
   }
   const server = await fauxServer({
-    ultimateRoot: resolve('.'),
+    ultimateRoot: await sharedRoot(),
     projectRoot,
     userHome: home,
     home: join(home, 'state'),
@@ -534,7 +544,7 @@ it('opens a re-enabled dependent after the provider it needs, whatever their nam
   const projectRoot = join(home, 'project')
   await mkdir(projectRoot)
   const server = await fauxServer({
-    ultimateRoot: resolve('.'),
+    ultimateRoot: await sharedRoot(),
     projectRoot,
     userHome: home,
     home: join(home, 'state'),

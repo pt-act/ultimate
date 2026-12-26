@@ -1,4 +1,3 @@
-import { resolve } from 'node:path'
 import { ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import { afterEach, expect, it } from 'vitest'
 import { context } from '../server/harness.ts'
@@ -6,8 +5,9 @@ import { EventFeed } from '../server/events.ts'
 import { ChangedEvent } from '../shared/events.ts'
 import { UiState } from '../shared/ui-state.ts'
 import { SOURCE_HEADER } from '../shared/protocol.ts'
-import { fauxServer, removeTemp, temp } from './helpers.ts'
+import { fauxServer, removeTemp, sharedSourceCopy, temp } from './helpers.ts'
 
+const source = sharedSourceCopy('ultimate-ui-changed-source-')
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const close of cleanup.splice(0).toReversed()) await close()
@@ -20,7 +20,7 @@ async function serve(home?: string) {
     home = made
   }
   const server = await fauxServer({
-    ultimateRoot: resolve('.'),
+    ultimateRoot: await source(),
     projectRoot: home,
     userHome: home,
     home: `${home}/state`,

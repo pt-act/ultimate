@@ -1,13 +1,15 @@
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { fauxServer, post, temp, removeTemp } from '../../../test/helpers.ts'
+import { fauxServer, post, sharedSourceCopy, temp, removeTemp } from '../../../test/helpers.ts'
 import { updateSettings } from '../../../lib/settings.ts'
+
+const source = sharedSourceCopy('ultimate-onboarding-source-')
 
 it('shows Get ready until it is done or the user turned it off, across restarts', async () => {
   const home = await temp('ultimate-onboarding-')
   const userFile = join(home, '.ultimate/settings.json')
   const options = {
-    ultimateRoot: resolve('.'),
+    ultimateRoot: await source(),
     projectRoot: home,
     userHome: home,
     home: join(home, 'state'),

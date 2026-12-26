@@ -2,14 +2,14 @@ import type { ConversationId } from '@earendil-works/pi-durable'
 import { InboxDoc } from '@earendil-works/pi-durable'
 import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux'
 import type { FauxResponseFactory } from '@earendil-works/pi-ai/providers/faux'
-import { resolve } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { context } from '../../../server/harness.ts'
-import { fauxServer, post, temp } from '../../../test/helpers.ts'
+import { fauxServer, post, sharedSourceCopy, temp } from '../../../test/helpers.ts'
 import { add, LastOpenListCommittedWithInput as Seen, mark, update } from '../server.ts'
 
 type Server = Awaited<ReturnType<typeof fauxServer>>
 const servers: Server[] = []
+const source = sharedSourceCopy('ultimate-inbox-note-source-')
 afterEach(async () => {
   for (const server of servers.splice(0)) await server.close()
 })
@@ -20,7 +20,7 @@ const WHOLE =
 /** @ultimate on a faux server with two open to-dos; an input holding HOLD stays busy until `release`. */
 async function launch(home?: string) {
   const state = home ?? (await temp('ultimate-inbox-note-'))
-  const server = await fauxServer({ ultimateRoot: resolve('.'), home: state, userHome: state })
+  const server = await fauxServer({ ultimateRoot: await source(), home: state, userHome: state })
   servers.push(server)
   const entered = Promise.withResolvers<void>()
   const hold = Promise.withResolvers<void>()
